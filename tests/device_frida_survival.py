@@ -42,24 +42,40 @@ def current_main_pid() -> int | None:
     return int(match.group()) if match else None
 
 
+def proc_stat_state(stat_line: str) -> str | None:
+    command_end = stat_line.rfind(")")
+    if command_end < 0:
+        return None
+    fields = stat_line[command_end + 1 :].split()
+    return fields[0] if fields else None
+
+
 def pid_alive(pid: int) -> bool:
-    result = subprocess.run(
-        [ADB, "-s", DEVICE, "shell", f"su -c 'kill -0 {pid}'"],
-        text=True,
-        capture_output=True,
-        timeout=10,
-        check=False,
-    )
-    return result.returncode == 0
+    stat_line = adb_root(f"cat /proc/{pid}/stat", allow_failure=True)
+    return proc_stat_state(stat_line) not in (None, "Z", "X")
+
+
+def system_server_alive() -> bool:
+    return bool(adb_root("pidof system_server", allow_failure=True))
 
 
 def app_is_resumed() -> bool:
-    output = adb_root('dumpsys activity activities | grep -iE "Resumed:|ResumedActivity|topResumedActivity" | tail -1')
+    try:
+        output = adb_root(
+            'dumpsys activity activities | grep -iE '
+            '"Resumed:|ResumedActivity|topResumedActivity" | tail -1'
+        )
+    except Exception:
+        return False
     return PACKAGE in output
 
 
 def run(args: argparse.Namespace) -> int:
-    adb_root(f"am force-stop {PACKAGE}")
+    try:
+        adb_root(f"am force-stop {PACKAGE}")
+    except Exception as error:
+        print(f"FAIL mode={args.mode} pid=None reason=setup failed: {error}")
+        return 1
     target_pid: int | None = None
     if args.mode == "attach":
         subprocess.run(
@@ -197,8 +213,24 @@ def run(args: argparse.Namespace) -> int:
                 except subprocess.TimeoutExpired:
                     outcome += " or final SIGKILL"
 
+    if outcome == "survived" and target_pid is not None:
+        cleanup_deadline = time.monotonic() + 5
+        while time.monotonic() < cleanup_deadline:
+            if not pid_alive(target_pid):
+                outcome = "main PID exited after guard teardown"
+                break
+            if not system_server_alive():
+                outcome = "system_server exited after guard teardown"
+                break
+            time.sleep(0.25)
+        if outcome == "survived" and not app_is_resumed():
+            outcome = "app activity stopped after guard teardown"
+
     if outcome != "survived":
-        adb_root(f"am force-stop {PACKAGE}")
+        try:
+            adb_root(f"am force-stop {PACKAGE}", allow_failure=True)
+        except Exception:
+            pass
         print(f"FAIL mode={args.mode} pid={target_pid} reason={outcome} log={log_path}")
         return 1
     print(f"PASS mode={args.mode} pid={target_pid} duration={args.duration}s log={log_path}")

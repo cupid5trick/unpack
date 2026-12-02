@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from frida_guard import (
+    enable_device_spawn_gating,
     extraction_hook_report_ready,
     is_package_process,
-    is_zygote_process,
     process_identity,
     resume_process,
     seccomp_report_ready,
@@ -37,11 +37,26 @@ class ProcessIdentityTests(unittest.TestCase):
         self.assertTrue(is_package_process("com.swhysc.scyd:tools", "com.swhysc.scyd"))
         self.assertFalse(is_package_process("com.swhysc.scyd.other", "com.swhysc.scyd"))
 
-    def test_zygote_match_excludes_webview_zygote(self) -> None:
-        for name in ("zygote", "zygote32", "zygote64"):
-            with self.subTest(name=name):
-                self.assertTrue(is_zygote_process(name))
-        self.assertFalse(is_zygote_process("webview_zygote"))
+class DeviceSpawnGatingTests(unittest.TestCase):
+    def test_device_gating_avoids_process_enumeration_and_zygote_attach(self) -> None:
+        device = Mock()
+        device.enumerate_processes.side_effect = AssertionError(
+            "Frida process enumeration is unavailable on this device"
+        )
+
+        with patch("frida_guard.emit"):
+            enable_device_spawn_gating(device)
+
+        device.enable_spawn_gating.assert_called_once_with()
+        device.attach.assert_not_called()
+        device.enumerate_processes.assert_not_called()
+
+    def test_device_gating_failure_aborts_with_context(self) -> None:
+        device = Mock()
+        device.enable_spawn_gating.side_effect = RuntimeError("backend unavailable")
+
+        with self.assertRaisesRegex(RuntimeError, "device spawn gating: backend unavailable"):
+            enable_device_spawn_gating(device)
 
     def test_suspend_refuses_pid_that_does_not_match_package(self) -> None:
         with (

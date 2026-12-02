@@ -100,10 +100,67 @@ function runForArch(arch) {
     assert.ok(index + 1 + jt < instructionCount, arch + " jt target is in range");
     assert.ok(index + 1 + jf < instructionCount, arch + " jf target is in range");
   }
+
+  return { filter, instructionCount };
+}
+
+function runFilter(filter, instructionCount, data) {
+  let accumulator = 0;
+  for (let pc = 0; pc < instructionCount; ) {
+    const offset = pc * 8;
+    const code = filter.readUInt16LE(offset);
+    const jt = filter.readUInt8(offset + 2);
+    const jf = filter.readUInt8(offset + 3);
+    const value = filter.readUInt32LE(offset + 4);
+
+    if (code === 0x20) {
+      if (value === 0) accumulator = data.nr;
+      else if (value === 4) accumulator = data.arch;
+      else if (value >= 16 && (value - 16) % 8 === 0) {
+        accumulator = data.args[(value - 16) / 8] >>> 0;
+      } else {
+        throw new Error("unsupported BPF absolute load at offset " + value);
+      }
+      pc++;
+    } else if (code === 0x15) {
+      pc += 1 + (accumulator === value ? jt : jf);
+    } else if (code === 0x06) {
+      return value;
+    } else {
+      throw new Error("unsupported BPF opcode 0x" + code.toString(16));
+    }
+  }
+  throw new Error("BPF program terminated without BPF_RET");
 }
 
 for (const arch of ["arm64", "arm", "x64"]) {
-  runForArch(arch);
+  const { filter, instructionCount } = runForArch(arch);
+  if (arch === "arm64") {
+    const arm64 = 0xc00000b7;
+    const allow = 0x7fff0000;
+    const errnoSuccess = 0x00050000;
+    const run = (nr, args) =>
+      runFilter(filter, instructionCount, { nr, arch: arm64, args });
+
+    assert.equal(
+      run(134, [11, 0x1000]),
+      errnoSuccess,
+      "non-null rt_sigaction(SIGSEGV, act) keeps Frida's installed handler",
+    );
+    assert.equal(
+      run(134, [11, 0]),
+      allow,
+      "rt_sigaction(SIGSEGV, NULL, oldact) can query the installed handler",
+    );
+    assert.equal(
+      run(134, [10, 0x1000]),
+      allow,
+      "rt_sigaction for signals other than SIGSEGV remains allowed",
+    );
+    assert.equal(run(94, [1]), errnoSuccess, "exit_group(1) is suppressed");
+    assert.equal(run(94, [127]), errnoSuccess, "exit_group(127) is suppressed");
+    assert.equal(run(94, [0]), allow, "other exit_group statuses remain allowed");
+  }
 }
 
-console.log("seccomp guard BPF layout passed for arm64, arm, and x64");
+console.log("seccomp guard BPF layout and behavior passed for arm64, arm, and x64");

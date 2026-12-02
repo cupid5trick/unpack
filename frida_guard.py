@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Run Frida with signal protection installed before app processes resume.
 
-Both modes gate Android zygote children and protect matching package processes
-before resuming them. Attach mode also snapshots and briefly group-stops the
+Both modes use Frida device spawn gating for app launches and child gating on
+protected app sessions. Attach mode also snapshots and briefly group-stops the
 existing process group. If live attach cannot protect that group, it force-stops
-and relaunches the package through the same zygote-gated path.
+and relaunches the package through the same guarded path.
 """
 
 from __future__ import annotations
@@ -36,8 +36,12 @@ def is_target(package: str, identifiers: tuple[str | None, ...]) -> bool:
     )
 
 
-def is_zygote_process(name: str) -> bool:
-    return name in {"zygote", "zygote32", "zygote64"}
+def enable_device_spawn_gating(device: Any) -> None:
+    try:
+        device.enable_spawn_gating()
+    except Exception as error:
+        raise RuntimeError(f"could not enable Frida device spawn gating: {error}") from error
+    emit("device_spawn_gating_enabled", scope="default")
 
 
 def adb_signal(adb: str, device_id: str, pid: int, signal_name: str) -> None:
@@ -295,8 +299,8 @@ def main() -> int:
         return succeeded
 
     try:
-        # Connect before deciding which process to guard. Attach mode gates
-        # zygote children before selecting a main PID from a fresh snapshot.
+        # Connect before deciding which process to guard. Attach mode enables
+        # device spawn gating before selecting a main PID from a fresh snapshot.
         import frida
 
         device = frida.get_device(args.device, timeout=10)
@@ -306,10 +310,10 @@ def main() -> int:
 
     source = build_source(args.script, prearmed=True)
     guard_source = args.guard_script.read_text(encoding="utf-8")
-    spawn_events: queue.Queue[tuple[int, str | None, str | None] | None] = queue.Queue()
+    spawn_events: queue.Queue[tuple[int, str | None, str | None, str] | None] = queue.Queue()
     sessions: dict[int, Any] = {}
     scripts: dict[int, list[Any]] = {}
-    zygote_sessions: dict[int, Any] = {}
+    child_gating_sessions: dict[int, Any] = {}
     sessions_lock = threading.RLock()
     primary_pid: int | None = None
     primary_resumed = False
@@ -319,49 +323,38 @@ def main() -> int:
     primary_spawn_source_name: str | None = None
     primary_spawn_error: str | None = None
     primary_ready = threading.Event()
+    spawn_gating_lost = threading.Event()
+    shutting_down = threading.Event()
+    spawn_gating_complete = False
 
-    def on_child_added(child: Any) -> None:
+    def queue_gated_process(process: Any, source: str) -> None:
         spawn_events.put(
             (
-                int(child.pid),
-                getattr(child, "identifier", None),
-                getattr(child, "path", None),
+                int(process.pid),
+                getattr(process, "identifier", None),
+                getattr(process, "path", None),
+                source,
             )
         )
 
-    def enable_zygote_child_gating() -> None:
-        processes = device.enumerate_processes()
-        zygotes = [
-            process
-            for process in processes
-            if is_zygote_process(str(getattr(process, "name", "")))
-        ]
-        if not zygotes:
-            raise RuntimeError("could not find an Android zygote process")
-        failures: list[str] = []
-        for process in zygotes:
-            pid = int(process.pid)
-            try:
-                session = device.attach(pid)
-                session.enable_child_gating()
-                zygote_sessions[pid] = session
-                emit(
-                    "zygote_child_gating_enabled",
-                    pid=pid,
-                    name=getattr(process, "name", None),
-                )
-            except Exception as error:
-                failures.append(f"{getattr(process, 'name', pid)}: {error}")
-                emit(
-                    "zygote_child_gating_error",
-                    pid=pid,
-                    name=getattr(process, "name", None),
-                    error=str(error),
-                )
-        if not zygote_sessions:
-            raise RuntimeError(
-                "could not enable child gating on any zygote: " + "; ".join(failures)
-            )
+    def on_spawn_added(spawn: Any) -> None:
+        queue_gated_process(spawn, "device-spawn-gating")
+
+    def on_child_added(child: Any) -> None:
+        queue_gated_process(child, "target-child-gating")
+
+    def on_spawn_gating_disabled(reason: Any) -> None:
+        if shutting_down.is_set():
+            emit("device_spawn_gating_disabled", reason=str(reason))
+            return
+        spawn_gating_lost.set()
+        emit("device_spawn_gating_lost", reason=str(reason))
+        try:
+            adb_force_stop(args.adb, args.device, args.package)
+            emit("package_force_stopped_after_spawn_gating_lost")
+        except Exception as error:
+            emit("package_force_stop_after_spawn_gating_lost_error", error=str(error))
+        primary_ready.set()
 
     def resume_gated_process(pid: int) -> bool:
         try:
@@ -413,6 +406,7 @@ def main() -> int:
         hook_ready_record: dict[str, Any] = {}
         session = None
         loaded_scripts: list[Any] = []
+        child_gating_enabled = False
         try:
             attach_started = time.monotonic()
             emit("process_attach_stage", pid=pid, stage="attach_start", source=source_name)
@@ -429,6 +423,11 @@ def main() -> int:
                     "session_detached", pid=process_pid, reason=reason, crash=crash
                 ),
             )
+            session.enable_child_gating()
+            child_gating_enabled = True
+            with sessions_lock:
+                child_gating_sessions[pid] = session
+            emit("target_child_gating_enabled", pid=pid)
 
             def on_guard_message(message: dict[str, Any], data: bytes | None) -> None:
                 if message.get("type") == "send":
@@ -525,7 +524,13 @@ def main() -> int:
             with sessions_lock:
                 sessions.pop(pid, None)
                 scripts.pop(pid, None)
+                child_gating_sessions.pop(pid, None)
             if session is not None:
+                if child_gating_enabled:
+                    try:
+                        session.disable_child_gating()
+                    except Exception:
+                        pass
                 try:
                     session.detach()
                 except Exception:
@@ -543,7 +548,7 @@ def main() -> int:
             if item is None:
                 spawn_events.task_done()
                 return
-            pid, identifier, path = item
+            pid, identifier, path, event_source = item
             try:
                 is_primary = pid == primary_pid
                 if (
@@ -562,9 +567,7 @@ def main() -> int:
                 if not is_target(args.package, (identifier, path)):
                     resume_gated_process(pid)
                     continue
-                # Zygote-gated children may not appear in enumerate_processes()
-                # until they are resumed. The child-added record is the source
-                # of identity here; attach errors handle a child that exited.
+                # Gated process events provide identity before the process runs.
                 emit("target_spawn_paused", pid=pid, identifier=identifier, path=path)
                 with sessions_lock:
                     already_protected = pid in protected_targets
@@ -579,7 +582,7 @@ def main() -> int:
                 source_name = (
                     primary_spawn_source_name
                     if is_primary and primary_spawn_source_name
-                    else "zygote-child-gating"
+                    else event_source
                 )
                 if protect_process(pid, identifier, source_name):
                     resumed = resume_gated_process(pid)
@@ -632,14 +635,24 @@ def main() -> int:
         primary_spawn_source_name = source_name
         primary_spawn_error = None
         primary_ready.clear()
+        if spawn_gating_lost.is_set():
+            raise RuntimeError("Frida device spawn gating was disabled unexpectedly")
         adb_force_stop(args.adb, args.device, args.package)
         emit("guarded_package_launch_started", package=args.package, source=source_name)
         adb_start_package(args.adb, args.device, args.package)
-        if not primary_ready.wait(args.ready_timeout * 2 + 10):
+        deadline = time.monotonic() + args.ready_timeout * 2 + 10
+        while not primary_ready.wait(0.2):
+            if spawn_gating_lost.is_set():
+                raise RuntimeError("Frida device spawn gating was disabled unexpectedly")
+            if time.monotonic() >= deadline:
+                break
+        if not primary_ready.is_set():
             adb_force_stop(args.adb, args.device, args.package)
             raise RuntimeError(
                 f"timed out waiting for a protected main process for {args.package}"
             )
+        if spawn_gating_lost.is_set():
+            raise RuntimeError("Frida device spawn gating was disabled unexpectedly")
         primary_spawn_event_name = None
         if primary_spawn_error is not None:
             adb_force_stop(args.adb, args.device, args.package)
@@ -667,7 +680,7 @@ def main() -> int:
                 break
             else:
                 if item is not None:
-                    pid, identifier, path = item
+                    pid, identifier, path, _event_source = item
                     if is_target(args.package, (identifier, path)):
                         terminate_gated_process(pid, "discarding stale gated app spawn")
                     else:
@@ -687,7 +700,7 @@ def main() -> int:
                 "process_attach_complete",
                 pid=main_pid,
                 protection_ready=True,
-                source="zygote-child-gating",
+                source="target-child-gating",
             )
         else:
             try:
@@ -772,18 +785,19 @@ def main() -> int:
             )
 
     device.on("child-added", on_child_added)
-    gating_enabled = False
+    device.on("spawn-added", on_spawn_added)
+    device.on("spawn-gating-disabled", on_spawn_gating_disabled)
     worker = threading.Thread(target=spawn_worker, name="frida-guard-spawns", daemon=True)
     worker_started = False
     try:
-        enable_zygote_child_gating()
-        gating_enabled = True
         start_worker()
+        enable_device_spawn_gating(device)
+        spawn_gating_complete = True
         if args.mode == "spawn":
-            start_guarded_spawn("zygote-child-gating", "frida_spawned_pid")
+            start_guarded_spawn("frida-device-spawn-gating", "frida_spawned_pid")
         else:
-            # Gate zygote children before taking the process snapshot. Package
-            # services created during discovery stay paused until protected.
+            # Gate new app launches before selecting a main PID from a fresh
+            # snapshot. Target app sessions also gate their own child processes.
             try:
                 process_snapshot = device.enumerate_processes()
             except Exception as error:
@@ -834,18 +848,30 @@ def main() -> int:
             mode=args.mode,
             package=args.package,
             attached_pids=sorted(sessions),
-            zygote_child_gating=bool(zygote_sessions),
+            device_spawn_gating=spawn_gating_complete,
+            target_child_gating_pids=sorted(child_gating_sessions),
             instruction="Press Ctrl-C to detach the guard",
         )
         while True:
+            if spawn_gating_lost.is_set():
+                raise RuntimeError("Frida device spawn gating was disabled unexpectedly")
             time.sleep(1)
     except KeyboardInterrupt:
         emit("guard_stopping")
     except Exception as error:
         emit("guard_error", error=str(error))
+        if not spawn_gating_complete:
+            try:
+                adb_force_stop(args.adb, args.device, args.package)
+                emit("package_force_stopped_after_spawn_gating_error")
+            except Exception as force_stop_error:
+                emit(
+                    "package_force_stop_after_spawn_gating_error",
+                    error=str(force_stop_error),
+                )
         return 1
     finally:
-        if gating_enabled and not worker_started and spawn_events.unfinished_tasks:
+        if spawn_gating_complete and not worker_started and spawn_events.unfinished_tasks:
             try:
                 adb_force_stop(args.adb, args.device, args.package)
                 emit("unserviced_gated_spawns_force_stopped")
@@ -891,10 +917,15 @@ def main() -> int:
                         adb_force_stop(args.adb, args.device, args.package)
                     except Exception as error:
                         emit("primary_process_force_stop_error", error=str(error))
-        try:
-            device.off("child-added", on_child_added)
-        except Exception:
-            pass
+        for event_name, callback in (
+            ("child-added", on_child_added),
+            ("spawn-added", on_spawn_added),
+            ("spawn-gating-disabled", on_spawn_gating_disabled),
+        ):
+            try:
+                device.off(event_name, callback)
+            except Exception:
+                pass
         if worker_started:
             drain_deadline = time.monotonic() + args.ready_timeout * 2 + 10.0
             while spawn_events.unfinished_tasks and time.monotonic() < drain_deadline:
@@ -912,7 +943,7 @@ def main() -> int:
         spawn_events.put(None)
         if worker_started:
             worker.join(timeout=5)
-        if gating_enabled:
+        if child_gating_sessions:
             try:
                 pending_children = device.enumerate_pending_children()
             except Exception as error:
@@ -934,19 +965,42 @@ def main() -> int:
                             emit("pending_app_child_force_stop_error", error=str(error))
                 else:
                     resume_gated_process(pid)
-            for session in zygote_sessions.values():
+            for session in child_gating_sessions.values():
                 try:
                     session.disable_child_gating()
                 except Exception:
                     pass
+        if spawn_gating_complete:
+            try:
+                pending_spawns = device.enumerate_pending_spawn()
+            except Exception as error:
+                pending_spawns = []
+                emit("pending_spawn_enumeration_error", error=str(error))
+            for spawn in pending_spawns:
+                pid = int(spawn.pid)
+                identifier = getattr(spawn, "identifier", None)
+                path = getattr(spawn, "path", None)
+                if is_target(args.package, (identifier, path)):
+                    if pid in protected_targets:
+                        resume_gated_process(pid)
+                    elif not terminate_gated_process(
+                        pid, "controller stopped with an unprotected app spawn gated"
+                    ):
+                        try:
+                            adb_force_stop(args.adb, args.device, args.package)
+                        except Exception as error:
+                            emit("pending_app_spawn_force_stop_error", error=str(error))
+                else:
+                    resume_gated_process(pid)
+            shutting_down.set()
+            try:
+                device.disable_spawn_gating()
+                emit("device_spawn_gating_disable_requested")
+            except Exception as error:
+                emit("device_spawn_gating_disable_error", error=str(error))
         with sessions_lock:
             active_sessions = list(sessions.values())
         for session in active_sessions:
-            try:
-                session.detach()
-            except Exception:
-                pass
-        for session in zygote_sessions.values():
             try:
                 session.detach()
             except Exception:
