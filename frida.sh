@@ -13,16 +13,16 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [--attach] [-l SCRIPT]
 
-With the Frida Python bindings installed, spawn $PACKAGE, load SCRIPT, and
-install the signal guard before the app resumes. Scripted runs require the
-bindings so the guard is installed before resume; a bare spawn without SCRIPT
-uses the Frida CLI.
---attach enables child-process gating before discovering $PACKAGE processes,
+With the Frida Python bindings installed, gate Android zygote children, launch
+$PACKAGE, and install the signal guard before matching app processes resume.
+Scripted runs require the bindings so the guard is installed before resume; a
+bare spawn without SCRIPT uses the Frida CLI.
+--attach enables zygote child gating before discovering $PACKAGE processes,
 then stops the existing process group while the guard and hook are installed.
 If no main process remains, live injection fails, or any process cannot be
-protected, the controller force-stops and relaunches the package suspended under
-Frida; the PID changes and in-memory app state resets. Keep the command running
-while you use the Frida session; press Ctrl-C to detach.
+protected, the controller force-stops and relaunches the package through the
+zygote-gated path; the PID changes and in-memory app state resets. Keep the
+command running while you use the Frida session; press Ctrl-C to detach.
 
 On arm64, seccomp returns success without delivering SIGKILL/SIGABRT sends
 from protected processes, including raw SVC calls. Hooked libc paths for
@@ -138,7 +138,8 @@ if [[ -n "$SCRIPT" ]]; then
             printf 'Gating new app children, discovering %s, and attaching with thread identity checks.\n' \
                 "$PACKAGE" >&2
         else
-            printf 'Spawning %s suspended and guarding it before resume.\n' "$PACKAGE" >&2
+            printf 'Gating zygote children, launching %s, and protecting it before resume.\n' \
+                "$PACKAGE" >&2
         fi
         exec "$PYTHON_BIN" "${GUARD_ARGS[@]}"
     elif ((ATTACH)); then

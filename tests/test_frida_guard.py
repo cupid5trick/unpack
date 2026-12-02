@@ -7,7 +7,9 @@ from unittest.mock import patch
 from frida_guard import (
     extraction_hook_report_ready,
     is_package_process,
+    is_zygote_process,
     process_identity,
+    resume_process,
     seccomp_report_ready,
     suspend_process,
 )
@@ -35,6 +37,12 @@ class ProcessIdentityTests(unittest.TestCase):
         self.assertTrue(is_package_process("com.swhysc.scyd:tools", "com.swhysc.scyd"))
         self.assertFalse(is_package_process("com.swhysc.scyd.other", "com.swhysc.scyd"))
 
+    def test_zygote_match_excludes_webview_zygote(self) -> None:
+        for name in ("zygote", "zygote32", "zygote64"):
+            with self.subTest(name=name):
+                self.assertTrue(is_zygote_process(name))
+        self.assertFalse(is_zygote_process("webview_zygote"))
+
     def test_suspend_refuses_pid_that_does_not_match_package(self) -> None:
         with (
             patch("frida_guard.process_identity", return_value=("com.other.app", "1")),
@@ -51,8 +59,9 @@ class ProcessIdentityTests(unittest.TestCase):
             patch("frida_guard.process_state", side_effect=["R", "T"]),
             patch("frida_guard.adb_signal") as signal,
         ):
-            self.assertTrue(
-                suspend_process("adb", "device", 123, "com.swhysc.scyd")
+            self.assertEqual(
+                suspend_process("adb", "device", 123, "com.swhysc.scyd"),
+                (True, identity),
             )
         signal.assert_called_once_with("adb", "device", 123, "STOP")
 
@@ -78,8 +87,9 @@ class ProcessIdentityTests(unittest.TestCase):
             patch("frida_guard.process_state", return_value="T"),
             patch("frida_guard.adb_signal") as signal,
         ):
-            self.assertFalse(
-                suspend_process("adb", "device", 123, "com.swhysc.scyd")
+            self.assertEqual(
+                suspend_process("adb", "device", 123, "com.swhysc.scyd"),
+                (False, identity),
             )
         signal.assert_not_called()
 
@@ -97,6 +107,28 @@ class ProcessIdentityTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "changed identity"):
                 suspend_process("adb", "device", 123, "com.swhysc.scyd")
         signal.assert_not_called()
+
+
+class ProcessResumeTests(unittest.TestCase):
+    def test_resume_rechecks_identity_before_signaling(self) -> None:
+        expected_identity = ("com.swhysc.scyd", "98765")
+        reused_identity = ("com.other.app", "12345")
+        with (
+            patch("frida_guard.process_identity", return_value=reused_identity),
+            patch("frida_guard.adb_signal") as signal,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "changed identity before resume"):
+                resume_process("adb", "device", 123, expected_identity)
+        signal.assert_not_called()
+
+    def test_resume_signals_the_verified_process(self) -> None:
+        identity = ("com.swhysc.scyd", "98765")
+        with (
+            patch("frida_guard.process_identity", return_value=identity),
+            patch("frida_guard.adb_signal") as signal,
+        ):
+            resume_process("adb", "device", 123, identity)
+        signal.assert_called_once_with("adb", "device", 123, "CONT")
 
 
 class SeccompReportTests(unittest.TestCase):
