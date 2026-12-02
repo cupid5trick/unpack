@@ -81,6 +81,18 @@ class RetryTests(unittest.TestCase):
         self.assertGreater(attempts, 1)
         self.assertLess(time.monotonic(), deadline + 0.02)
 
+    def test_deadline_timer_start_failure_is_reported_unarmed(self) -> None:
+        expired = Mock()
+        with patch(
+            "frida_guard.threading.Timer.start",
+            side_effect=RuntimeError("thread limit reached"),
+        ):
+            deadline = SpawnGateDeadline(1, expired)
+
+        self.assertFalse(deadline.armed)
+        self.assertFalse(deadline.finish())
+        expired.assert_not_called()
+
 
 class DeviceSpawnGatingTests(unittest.TestCase):
     def test_device_gating_avoids_process_enumeration_and_zygote_attach(self) -> None:

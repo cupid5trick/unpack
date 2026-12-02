@@ -103,7 +103,19 @@ class SpawnGateDeadline:
         self._state = "pending"
         self._timer = threading.Timer(timeout, self._expire)
         self._timer.daemon = True
-        self._timer.start()
+        try:
+            self._timer.start()
+            self._armed = True
+        except Exception as error:
+            self._armed = False
+            with self._lock:
+                self._state = "expired"
+            self._timer_start_error = str(error)
+
+    @property
+    def armed(self) -> bool:
+        """Whether a timer thread was created to enforce the deadline."""
+        return self._armed
 
     def _expire(self) -> None:
         with self._lock:
@@ -580,7 +592,8 @@ def main() -> int:
         # device spawn gating before selecting a main PID from a fresh snapshot.
         import frida
 
-        device = frida.get_device(args.device, timeout=10)
+        frida_manager = frida.get_device_manager()
+        device = frida_manager.get_device(args.device, timeout=10)
     except Exception as error:
         emit("device_error", device=args.device, error=str(error))
         return 1
@@ -617,6 +630,24 @@ def main() -> int:
     spawn_gating_lost = threading.Event()
     shutting_down = threading.Event()
     spawn_gating_complete = False
+    frida_manager_close_lock = threading.Lock()
+    frida_manager_close_started = False
+
+    def close_frida_manager(reason: str) -> None:
+        nonlocal frida_manager_close_started
+        with frida_manager_close_lock:
+            if frida_manager_close_started:
+                return
+            frida_manager_close_started = True
+        try:
+            frida_manager.close()
+            emit("frida_device_manager_closed", reason=reason)
+        except Exception as error:
+            emit(
+                "frida_device_manager_close_failed",
+                reason=reason,
+                error=str(error),
+            )
 
     def expire_target_spawn(
         pid: int, source: str, watchdog_cutoff: float
@@ -688,6 +719,7 @@ def main() -> int:
         pid = int(process.pid)
         identifier = getattr(process, "identifier", None)
         path = getattr(process, "path", None)
+        deadline_start_failed = False
         if (
             requires_spawn_gate_deadline(source, watchdog_available)
             and is_target(args.package, (identifier, path))
@@ -707,10 +739,21 @@ def main() -> int:
 
             with gated_deadlines_lock:
                 if pid not in gated_deadlines:
-                    gated_deadlines[pid] = SpawnGateDeadline(
+                    deadline = SpawnGateDeadline(
                         TARGET_SPAWN_PROTECTION_DEADLINE_SECONDS,
                         expire_this_spawn,
                     )
+                    gated_deadlines[pid] = deadline
+                    deadline_start_failed = not deadline.armed
+            if deadline_start_failed:
+                emit(
+                    "target_spawn_deadline_timer_start_failed",
+                    pid=pid,
+                    error=deadline._timer_start_error,
+                )
+                # The Frida callback thread is already available; perform the
+                # bounded cleanup here instead of losing this gated spawn.
+                expire_this_spawn()
         spawn_events.put(
             (
                 pid,
@@ -733,7 +776,7 @@ def main() -> int:
         spawn_gating_lost.set()
         emit("device_spawn_gating_lost", reason=str(reason))
         try:
-            adb_force_stop(args.adb, args.device, args.package)
+            adb_force_stop(args.adb, args.device, args.package, timeout=0.75)
             emit("package_force_stopped_after_spawn_gating_lost")
         except Exception as error:
             emit("package_force_stop_after_spawn_gating_lost_error", error=str(error))
@@ -872,6 +915,22 @@ def main() -> int:
                 retry_window_seconds=PRIMARY_TERMINATION_RETRY_WINDOW_SECONDS,
                 spawn_still_inflight=primary_spawn_inflight.is_set(),
             )
+            if primary_spawn_inflight.is_set():
+                # Closing the manager cancels Frida I/O and releases a
+                # synchronous spawn blocked in the Android helper request.
+                close_frida_manager(
+                    "primary spawn did not return within retry window"
+                )
+                try:
+                    adb_force_stop(
+                        args.adb, args.device, args.package, timeout=0.75
+                    )
+                    emit("primary_package_force_stopped_after_spawn_cancel")
+                except Exception as error:
+                    emit(
+                        "primary_package_force_stop_after_spawn_cancel_failed",
+                        error=str(error),
+                    )
 
     def protect_process(
         pid: int,
@@ -1173,6 +1232,10 @@ def main() -> int:
             PRIMARY_SPAWN_PROTECTION_DEADLINE_SECONDS,
             lambda: expire_primary_spawn(primary_pid),
         )
+        if not primary_deadline.armed:
+            raise RuntimeError(
+                "could not start primary spawn protection deadline; launch aborted"
+            )
         primary_spawn_inflight.set()
         try:
             primary_pid = int(device.spawn(args.package))
@@ -1581,6 +1644,7 @@ def main() -> int:
                 session.detach()
             except Exception:
                 pass
+        close_frida_manager("guard shutdown")
     return 0
 
 
