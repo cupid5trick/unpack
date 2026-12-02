@@ -22,6 +22,7 @@ from frida_guard import (
     is_pending_primary_spawn,
     is_primary_package_process,
     primary_deadline_cleanup_action,
+    preserve_interrupted_primary_launch,
     preserve_uncertain_primary_launch,
     process_identity,
     requires_spawn_gate_deadline,
@@ -73,6 +74,65 @@ class GatedPackageLaunchTests(unittest.TestCase):
             launch_inflight, launch_uncertain, 123, deadline
         )
 
+        self.assertFalse(launch_inflight.is_set())
+        self.assertTrue(launch_uncertain.is_set())
+        deadline.cancel.assert_called_once_with()
+
+    def test_interrupted_unresolved_launch_keeps_gating_classification(self) -> None:
+        launch_inflight = threading.Event()
+        launch_uncertain = threading.Event()
+        primary_ready = threading.Event()
+        deadline = Mock()
+        launch_inflight.set()
+
+        self.assertTrue(
+            preserve_interrupted_primary_launch(
+                launch_inflight,
+                launch_uncertain,
+                primary_ready,
+                None,
+                deadline,
+            )
+        )
+        self.assertTrue(launch_inflight.is_set())
+        self.assertTrue(launch_uncertain.is_set())
+        deadline.cancel.assert_called_once_with()
+
+    def test_interrupted_launch_does_not_defer_after_primary_is_ready(self) -> None:
+        launch_inflight = threading.Event()
+        launch_uncertain = threading.Event()
+        primary_ready = threading.Event()
+        deadline = Mock()
+        launch_inflight.set()
+        primary_ready.set()
+
+        self.assertFalse(
+            preserve_interrupted_primary_launch(
+                launch_inflight,
+                launch_uncertain,
+                primary_ready,
+                123,
+                deadline,
+            )
+        )
+        self.assertFalse(launch_uncertain.is_set())
+        deadline.cancel.assert_not_called()
+
+    def test_interrupted_primary_worker_is_allowed_to_finish_protection(self) -> None:
+        launch_inflight = threading.Event()
+        launch_uncertain = threading.Event()
+        primary_ready = threading.Event()
+        deadline = Mock()
+
+        self.assertTrue(
+            preserve_interrupted_primary_launch(
+                launch_inflight,
+                launch_uncertain,
+                primary_ready,
+                123,
+                deadline,
+            )
+        )
         self.assertFalse(launch_inflight.is_set())
         self.assertTrue(launch_uncertain.is_set())
         deadline.cancel.assert_called_once_with()

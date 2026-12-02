@@ -74,6 +74,25 @@ def preserve_uncertain_primary_launch(
         deadline.cancel()
 
 
+def preserve_interrupted_primary_launch(
+    launch_inflight: threading.Event,
+    launch_uncertain: threading.Event,
+    primary_ready: threading.Event,
+    primary_pid: int | None,
+    deadline: SpawnGateDeadline | None,
+) -> bool:
+    """Retain gating if Ctrl-C interrupts an unresolved primary launch."""
+    if (
+        (not launch_inflight.is_set() and primary_pid is None)
+        or primary_ready.is_set()
+    ):
+        return False
+    preserve_uncertain_primary_launch(
+        launch_inflight, launch_uncertain, primary_pid, deadline
+    )
+    return True
+
+
 def uncertain_launch_recovery_owner(primary_pid: int | None) -> str:
     """Choose who owns recovery while the launch result remains uncertain."""
     return "spawn-worker" if primary_pid is not None else "device-spawn-gating"
@@ -1717,7 +1736,7 @@ def main() -> int:
             primary_launch_uncertain=primary_launch_uncertain.is_set(),
             instruction=(
                 "Launch outcome is uncertain; guard remains active for a late app spawn. "
-                "Ctrl-C waits for that launch to resolve; press Ctrl-C again "
+                "Ctrl-C waits for pending launch protection to resolve; press Ctrl-C again "
                 "to force teardown."
                 if primary_launch_uncertain.is_set()
                 else "Press Ctrl-C to detach the guard"
@@ -1728,6 +1747,21 @@ def main() -> int:
                 raise RuntimeError("Frida device spawn gating was disabled unexpectedly")
             time.sleep(1)
     except KeyboardInterrupt:
+        if preserve_interrupted_primary_launch(
+            primary_launch_inflight,
+            primary_launch_uncertain,
+            primary_ready,
+            primary_pid,
+            primary_deadline,
+        ):
+            primary_deadline = None
+            primary_deadline_at = None
+            emit(
+                "primary_launch_interrupted_outcome_uncertain_guard_retained",
+                package=args.package,
+                pid=primary_pid,
+                recovery_owner=uncertain_launch_recovery_owner(primary_pid),
+            )
         emit(
             "guard_stopping",
             primary_launch_uncertain=primary_launch_uncertain.is_set(),
