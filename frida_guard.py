@@ -25,6 +25,8 @@ from typing import Any
 
 FRIDA_SPAWN_GATING_WATCHDOG_SECONDS = 8.0
 TARGET_SPAWN_PROTECTION_DEADLINE_SECONDS = 4.0
+PRIMARY_SPAWN_PROTECTION_DEADLINE_SECONDS = 7.0
+FRIDA_WATCHDOG_SAFETY_MARGIN_SECONDS = 0.5
 
 
 def emit(event: str, **fields: Any) -> None:
@@ -51,6 +53,13 @@ def has_spawn_gating_watchdog(version: Any) -> bool:
 def requires_spawn_gate_deadline(source: str, watchdog_available: bool) -> bool:
     """Only unsolicited device spawns use Frida's short gate watchdog."""
     return watchdog_available and source == "device-spawn-gating"
+
+
+def bounded_wait_seconds(timeout: float, deadline: float | None) -> float:
+    """Cap a readiness wait at a shared startup deadline when one exists."""
+    if deadline is None:
+        return timeout
+    return max(0.0, min(timeout, deadline - time.monotonic()))
 
 
 class SpawnGateDeadline:
@@ -198,6 +207,44 @@ def adb_kill_target_processes(
         )
 
 
+def terminate_pending_target_spawns(
+    device: Any,
+    adb: str,
+    device_id: str,
+    package: str,
+    pids: list[int],
+    timeout: float,
+) -> tuple[bool, str | None, list[str]]:
+    """Try Frida kill, verified PID kill, then package force-stop."""
+    safe_pids = sorted({int(pid) for pid in pids if int(pid) > 0})
+    if not safe_pids:
+        return False, None, ["no pending target PIDs were available"]
+
+    failures: list[str] = []
+    frida_killed: list[int] = []
+    for pid in safe_pids:
+        try:
+            device.kill(pid)
+            frida_killed.append(pid)
+        except Exception as error:
+            failures.append(f"Frida kill {pid}: {error}")
+    if len(frida_killed) == len(safe_pids):
+        return True, "frida-device-kill", failures
+
+    try:
+        adb_kill_target_processes(adb, device_id, safe_pids, package, timeout)
+        return True, "adb-verified-pid-kill", failures
+    except Exception as error:
+        failures.append(f"ADB PID kill: {error}")
+
+    try:
+        adb_force_stop(adb, device_id, package, timeout=timeout)
+        return True, "adb-package-force-stop", failures
+    except Exception as error:
+        failures.append(f"ADB force-stop: {error}")
+        return False, None, failures
+
+
 def connect_spawn_gating_disabled(device: Any, callback: Any) -> bool:
     try:
         device.on("spawn-gating-disabled", callback)
@@ -233,7 +280,9 @@ def process_state(adb: str, device_id: str, pid: int) -> str | None:
     return None
 
 
-def process_identity(adb: str, device_id: str, pid: int) -> tuple[str, str] | None:
+def process_identity(
+    adb: str, device_id: str, pid: int, timeout: float | None = None
+) -> tuple[str, str] | None:
     """Return cmdline executable and proc start time for PID-reuse checks."""
     result = subprocess.run(
         [
@@ -246,6 +295,7 @@ def process_identity(adb: str, device_id: str, pid: int) -> tuple[str, str] | No
         capture_output=True,
         text=True,
         check=False,
+        timeout=timeout,
     )
     if result.returncode != 0 or "\n" not in result.stdout:
         return None
@@ -445,6 +495,8 @@ def main() -> int:
     primary_terminated = False
     primary_spawn_source_name: str | None = None
     primary_spawn_error: str | None = None
+    primary_deadline: SpawnGateDeadline | None = None
+    primary_deadline_at: float | None = None
     primary_ready = threading.Event()
     spawn_gating_lost = threading.Event()
     shutting_down = threading.Event()
@@ -461,53 +513,52 @@ def main() -> int:
         with gated_deadlines_lock:
             pending_pids = set(gated_deadlines)
         pending_pids.add(pid)
-        kill_succeeded = False
-        try:
-            adb_kill_target_processes(
+        pending_pids = sorted(pending_pids)
+        retry_until = time.monotonic() + max(
+            0.0,
+            FRIDA_SPAWN_GATING_WATCHDOG_SECONDS
+            - TARGET_SPAWN_PROTECTION_DEADLINE_SECONDS
+            - FRIDA_WATCHDOG_SAFETY_MARGIN_SECONDS,
+        )
+
+        def terminate_before_watchdog() -> None:
+            terminated, method, failures = terminate_pending_target_spawns(
+                device,
                 args.adb,
                 args.device,
-                sorted(pending_pids),
                 args.package,
-                timeout=1.5,
+                pending_pids,
+                timeout=0.75,
             )
-            kill_succeeded = True
+            if terminated:
+                emit(
+                    "pending_target_spawns_terminated_before_frida_watchdog",
+                    trigger_pid=pid,
+                    source=source,
+                    pids=pending_pids,
+                    via=method,
+                )
+                return
             emit(
-                "pending_target_spawns_killed_before_frida_watchdog",
+                "pending_target_spawn_termination_attempt_failed",
                 trigger_pid=pid,
                 source=source,
-                pids=sorted(pending_pids),
+                pids=pending_pids,
+                failures=failures,
             )
-        except Exception as error:
-            emit(
-                "pending_target_spawn_kill_failed",
-                trigger_pid=pid,
-                source=source,
-                pids=sorted(pending_pids),
-                error=str(error),
-            )
-        force_stop_succeeded = False
-        try:
-            adb_force_stop(args.adb, args.device, args.package, timeout=1.5)
-            force_stop_succeeded = True
-            emit(
-                "target_package_force_stopped_after_deadline",
-                trigger_pid=pid,
-                source=source,
-            )
-        except Exception as error:
-            emit(
-                "target_package_force_stop_after_deadline_failed",
-                trigger_pid=pid,
-                source=source,
-                error=str(error),
-            )
-        if not kill_succeeded and not force_stop_succeeded:
-            emit(
-                "target_spawn_deadline_termination_failed",
-                trigger_pid=pid,
-                source=source,
-                pids=sorted(pending_pids),
-            )
+            if time.monotonic() < retry_until:
+                retry = threading.Timer(0.25, terminate_before_watchdog)
+                retry.daemon = True
+                retry.start()
+            else:
+                emit(
+                    "target_spawn_deadline_termination_failed",
+                    trigger_pid=pid,
+                    source=source,
+                    pids=pending_pids,
+                )
+
+        terminate_before_watchdog()
 
     def take_gate_deadline(pid: int) -> SpawnGateDeadline | None:
         with gated_deadlines_lock:
@@ -578,7 +629,18 @@ def main() -> int:
                 reason=reason,
                 error=str(frida_error),
             )
-        identity = process_identity(args.adb, args.device, pid)
+        try:
+            identity = process_identity(
+                args.adb, args.device, pid, timeout=0.75
+            )
+        except Exception as error:
+            emit(
+                "unprotected_process_identity_error",
+                pid=pid,
+                reason=reason,
+                error=str(error),
+            )
+            return False
         if identity is None or not is_package_process(identity[0], args.package):
             emit(
                 "unprotected_process_kill_skipped",
@@ -588,7 +650,7 @@ def main() -> int:
             )
             return False
         try:
-            adb_signal(args.adb, args.device, pid, "KILL")
+            adb_signal(args.adb, args.device, pid, "KILL", timeout=0.75)
             emit("unprotected_process_killed", pid=pid, reason=reason, via="adb")
             return True
         except Exception as adb_error:
@@ -600,7 +662,41 @@ def main() -> int:
             )
             return False
 
-    def protect_process(pid: int, identifier: str | None, source_name: str) -> bool:
+    def expire_primary_spawn(pid: int) -> None:
+        nonlocal primary_terminated, primary_spawn_error
+        primary_spawn_error = (
+            "primary process protection exceeded the startup deadline"
+        )
+        primary_ready.set()
+        emit(
+            "primary_spawn_protection_deadline_expired",
+            pid=pid,
+            deadline_seconds=PRIMARY_SPAWN_PROTECTION_DEADLINE_SECONDS,
+        )
+        terminated = terminate_gated_process(
+            pid, "primary process protection deadline expired"
+        )
+        if not terminated:
+            try:
+                adb_force_stop(
+                    args.adb, args.device, args.package, timeout=0.75
+                )
+                terminated = True
+                emit("primary_package_force_stopped_after_deadline", pid=pid)
+            except Exception as error:
+                emit(
+                    "primary_package_force_stop_after_deadline_failed",
+                    pid=pid,
+                    error=str(error),
+                )
+        primary_terminated = terminated
+
+    def protect_process(
+        pid: int,
+        identifier: str | None,
+        source_name: str,
+        startup_deadline: float | None = None,
+    ) -> bool:
         ready = threading.Event()
         ready_record: dict[str, Any] = {}
         hook_ready = threading.Event()
@@ -650,12 +746,15 @@ def main() -> int:
                 scripts[pid] = loaded_scripts
             emit("process_attach_stage", pid=pid, stage="bootstrap_load_start")
             guard_script.load()
-            if not ready.wait(args.ready_timeout):
+            bootstrap_timeout = bounded_wait_seconds(
+                args.ready_timeout, startup_deadline
+            )
+            if not ready.wait(bootstrap_timeout):
                 emit(
                     "bootstrap_timeout",
                     pid=pid,
                     source=source_name,
-                    timeout_seconds=args.ready_timeout,
+                    timeout_seconds=bootstrap_timeout,
                 )
                 return False
             emit(
@@ -705,8 +804,14 @@ def main() -> int:
             with sessions_lock:
                 scripts[pid] = loaded_scripts
             script.load()
-            if not hook_ready.wait(args.ready_timeout):
-                emit("hook_readiness_timeout", pid=pid, source=source_name)
+            hook_timeout = bounded_wait_seconds(args.ready_timeout, startup_deadline)
+            if not hook_ready.wait(hook_timeout):
+                emit(
+                    "hook_readiness_timeout",
+                    pid=pid,
+                    source=source_name,
+                    timeout_seconds=hook_timeout,
+                )
                 return False
             if not extraction_hook_report_ready(hook_ready_record):
                 emit(
@@ -717,6 +822,13 @@ def main() -> int:
                 )
                 return False
             emit("instrumentation_ready", pid=pid, identifier=identifier, source=source_name)
+            if startup_deadline is not None and time.monotonic() >= startup_deadline:
+                emit(
+                    "primary_spawn_protection_deadline_missed",
+                    pid=pid,
+                    deadline_seconds=PRIMARY_SPAWN_PROTECTION_DEADLINE_SECONDS,
+                )
+                return False
             with sessions_lock:
                 protected_targets.add(pid)
             return True
@@ -776,7 +888,12 @@ def main() -> int:
                     if is_primary and primary_spawn_source_name
                     else event_source
                 )
-                protection_ready = protect_process(pid, identifier, source_name)
+                protection_ready = protect_process(
+                    pid,
+                    identifier,
+                    source_name,
+                    startup_deadline=primary_deadline_at if is_primary else None,
+                )
                 process_deadline = take_gate_deadline(pid)
                 if protection_ready and process_deadline is not None:
                     protection_ready = process_deadline.finish()
@@ -784,6 +901,8 @@ def main() -> int:
                         with sessions_lock:
                             protected_targets.discard(pid)
                         emit("target_spawn_protection_deadline_missed", pid=pid)
+                if protection_ready and is_primary and primary_deadline is not None:
+                    protection_ready = primary_deadline.finish()
                 if protection_ready:
                     resumed = resume_gated_process(pid)
                     if is_primary:
@@ -795,28 +914,48 @@ def main() -> int:
                     terminated = terminate_gated_process(
                         pid, "protection did not become ready"
                     )
+                    package_stopped = False
                     if not terminated:
-                        adb_force_stop(args.adb, args.device, args.package)
+                        try:
+                            adb_force_stop(
+                                args.adb, args.device, args.package, timeout=0.75
+                            )
+                            package_stopped = True
+                        except Exception as error:
+                            emit(
+                                "package_force_stop_after_protection_failure_error",
+                                pid=pid,
+                                error=str(error),
+                            )
                     elif process_deadline is not None:
                         process_deadline.cancel()
+                    if is_primary and primary_deadline is not None:
+                        primary_deadline.cancel()
                     if is_primary:
-                        primary_terminated = True
+                        primary_terminated = terminated or package_stopped
                         primary_spawn_error = "primary process protection did not become ready"
                         primary_ready.set()
             except Exception as error:
                 emit("spawn_worker_error", pid=pid, error=str(error))
-                if not terminate_gated_process(
+                terminated = terminate_gated_process(
                     pid, "spawn worker failed before protection completed"
-                ):
+                )
+                package_stopped = False
+                if not terminated:
                     try:
-                        adb_force_stop(args.adb, args.device, args.package)
+                        adb_force_stop(
+                            args.adb, args.device, args.package, timeout=0.75
+                        )
+                        package_stopped = True
                     except Exception as force_stop_error:
                         emit("spawn_worker_force_stop_error", error=str(force_stop_error))
                 process_deadline = take_gate_deadline(pid)
                 if process_deadline is not None:
                     process_deadline.cancel()
+                if pid == primary_pid and primary_deadline is not None:
+                    primary_deadline.cancel()
                 if pid == primary_pid:
-                    primary_terminated = True
+                    primary_terminated = terminated or package_stopped
                     primary_spawn_error = str(error)
                     primary_ready.set()
             finally:
@@ -832,6 +971,9 @@ def main() -> int:
         nonlocal primary_pid, primary_resumed, primary_protection_ready
         nonlocal primary_terminated
         nonlocal primary_spawn_source_name, primary_spawn_error
+        nonlocal primary_deadline, primary_deadline_at
+        if primary_deadline is not None:
+            primary_deadline.cancel()
         primary_pid = None
         primary_resumed = False
         primary_protection_ready = False
@@ -842,28 +984,55 @@ def main() -> int:
         if spawn_gating_lost.is_set():
             raise RuntimeError("Frida device spawn gating was disabled unexpectedly")
         emit("guarded_package_launch_started", package=args.package, source=source_name)
+        primary_deadline_at = (
+            time.monotonic() + PRIMARY_SPAWN_PROTECTION_DEADLINE_SECONDS
+        )
         primary_pid = int(device.spawn(args.package))
+        primary_deadline = SpawnGateDeadline(
+            max(0.001, primary_deadline_at - time.monotonic()),
+            lambda process_pid=primary_pid: expire_primary_spawn(process_pid),
+        )
         emit(event_name, pid=primary_pid, package=args.package)
         spawn_events.put((primary_pid, args.package, None, source_name))
-        deadline = time.monotonic() + args.ready_timeout * 2 + 10
         while not primary_ready.wait(0.2):
             if spawn_gating_lost.is_set():
                 raise RuntimeError("Frida device spawn gating was disabled unexpectedly")
-            if time.monotonic() >= deadline:
+            if (
+                primary_deadline_at is not None
+                and time.monotonic() >= primary_deadline_at
+            ):
                 break
         if not primary_ready.is_set():
-            adb_force_stop(args.adb, args.device, args.package)
+            if primary_pid is not None and not terminate_gated_process(
+                primary_pid, "primary process protection wait expired"
+            ):
+                adb_force_stop(args.adb, args.device, args.package, timeout=0.75)
             raise RuntimeError(
                 f"timed out waiting for a protected main process for {args.package}"
             )
         if spawn_gating_lost.is_set():
             raise RuntimeError("Frida device spawn gating was disabled unexpectedly")
         if primary_spawn_error is not None:
-            adb_force_stop(args.adb, args.device, args.package)
+            if primary_pid is not None:
+                terminated = terminate_gated_process(
+                    primary_pid, "primary process protection failed"
+                )
+                if not terminated:
+                    try:
+                        adb_force_stop(args.adb, args.device, args.package, timeout=0.75)
+                        terminated = True
+                    except Exception as error:
+                        emit("primary_process_force_stop_error", error=str(error))
+                primary_terminated = primary_terminated or terminated
             raise RuntimeError(primary_spawn_error)
         if primary_pid is None or not primary_protection_ready or not primary_resumed:
-            adb_force_stop(args.adb, args.device, args.package)
+            if primary_pid is not None and not terminate_gated_process(
+                primary_pid, "primary process did not reach resumed ready state"
+            ):
+                adb_force_stop(args.adb, args.device, args.package, timeout=0.75)
             raise RuntimeError("guarded package launch did not reach a resumed ready state")
+        if primary_deadline is not None:
+            primary_deadline.cancel()
         return primary_pid
 
     def fallback_to_guarded_spawn(old_pid: int | None, reason: str) -> int:
@@ -1075,6 +1244,8 @@ def main() -> int:
                 )
         return 1
     finally:
+        if primary_deadline is not None:
+            primary_deadline.cancel()
         if spawn_gating_complete and not worker_started and spawn_events.unfinished_tasks:
             try:
                 adb_force_stop(args.adb, args.device, args.package)

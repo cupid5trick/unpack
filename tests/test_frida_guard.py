@@ -10,6 +10,7 @@ from frida_guard import (
     SpawnGateDeadline,
     adb_kill_target_process,
     adb_kill_target_processes,
+    bounded_wait_seconds,
     connect_spawn_gating_disabled,
     enable_device_spawn_gating,
     extraction_hook_report_ready,
@@ -20,6 +21,7 @@ from frida_guard import (
     resume_process,
     seccomp_report_ready,
     suspend_process,
+    terminate_pending_target_spawns,
 )
 
 
@@ -173,6 +175,12 @@ class ProcessResumeTests(unittest.TestCase):
 
 
 class SpawnGateDeadlineTests(unittest.TestCase):
+    def test_readiness_wait_is_capped_by_shared_deadline(self) -> None:
+        deadline = time.monotonic() + 0.05
+        self.assertLessEqual(bounded_wait_seconds(20.0, deadline), 0.05)
+        self.assertEqual(bounded_wait_seconds(0.1, None), 0.1)
+        self.assertEqual(bounded_wait_seconds(20.0, time.monotonic() - 1), 0.0)
+
     def test_deadline_can_be_completed_before_expiry(self) -> None:
         expired = Mock()
         deadline = SpawnGateDeadline(60, expired)
@@ -227,6 +235,65 @@ class SpawnGateDeadlineTests(unittest.TestCase):
         self.assertIn('"$package"|"$package":*|"$package "*', remote_script)
         self.assertIn('kill -KILL "$pid"', remote_script)
         self.assertEqual(run.call_args.kwargs["timeout"], 1.5)
+
+    def test_deadline_uses_frida_kill_before_adb(self) -> None:
+        device = Mock()
+        with (
+            patch("frida_guard.adb_kill_target_processes") as adb_kill,
+            patch("frida_guard.adb_force_stop") as force_stop,
+        ):
+            terminated, method, failures = terminate_pending_target_spawns(
+                device, "adb", "device", "com.example.app", [123], 0.75
+            )
+
+        self.assertTrue(terminated)
+        self.assertEqual(method, "frida-device-kill")
+        self.assertEqual(failures, [])
+        device.kill.assert_called_once_with(123)
+        adb_kill.assert_not_called()
+        force_stop.assert_not_called()
+
+    def test_deadline_retries_adb_force_stop_after_frida_and_pid_kill_fail(self) -> None:
+        device = Mock()
+        device.kill.side_effect = RuntimeError("Frida channel unavailable")
+        with (
+            patch(
+                "frida_guard.adb_kill_target_processes",
+                side_effect=RuntimeError("ADB shell unavailable"),
+            ),
+            patch("frida_guard.adb_force_stop") as force_stop,
+        ):
+            terminated, method, failures = terminate_pending_target_spawns(
+                device, "adb", "device", "com.example.app", [123], 0.75
+            )
+
+        self.assertTrue(terminated)
+        self.assertEqual(method, "adb-package-force-stop")
+        self.assertEqual(len(failures), 2)
+        force_stop.assert_called_once_with(
+            "adb", "device", "com.example.app", timeout=0.75
+        )
+
+    def test_deadline_reports_when_all_termination_paths_fail(self) -> None:
+        device = Mock()
+        device.kill.side_effect = RuntimeError("Frida channel unavailable")
+        with (
+            patch(
+                "frida_guard.adb_kill_target_processes",
+                side_effect=RuntimeError("ADB shell unavailable"),
+            ),
+            patch(
+                "frida_guard.adb_force_stop",
+                side_effect=RuntimeError("ActivityManager unavailable"),
+            ),
+        ):
+            terminated, method, failures = terminate_pending_target_spawns(
+                device, "adb", "device", "com.example.app", [123], 0.75
+            )
+
+        self.assertFalse(terminated)
+        self.assertIsNone(method)
+        self.assertEqual(len(failures), 3)
 
 
 class SeccompReportTests(unittest.TestCase):
