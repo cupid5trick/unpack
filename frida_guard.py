@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Run Frida with signal protection installed before app processes resume.
 
-Both modes launch the primary app through Android while Frida spawn gating is
-active, so hooks are installed before the process resumes. Attach mode also
-snapshots and briefly group-stops the existing process group. If live attach
-cannot protect that group, it relaunches the package through the same gated path.
+Spawn mode launches through Android while Frida spawn gating is active. Attach
+mode first protects an existing process group and uses the same gated launch
+path only if attaching that group fails.
 """
 
 from __future__ import annotations
@@ -52,6 +51,27 @@ def is_target(package: str, identifiers: tuple[str | None, ...]) -> bool:
 def is_primary_package_process(package: str, identifier: str | None) -> bool:
     """Match the package's main process without claiming named app services."""
     return identifier == package
+
+
+def is_pending_primary_spawn(
+    package: str, identifier: str | None, launch_inflight: threading.Event
+) -> bool:
+    """Recognize a main-process spawn while an Android launch may still arrive."""
+    return launch_inflight.is_set() and is_primary_package_process(package, identifier)
+
+
+def preserve_uncertain_primary_launch(
+    launch_inflight: threading.Event,
+    launch_uncertain: threading.Event,
+    primary_pid: int | None,
+    deadline: SpawnGateDeadline | None,
+) -> None:
+    """Keep spawn gating armed when Android may still deliver the main process."""
+    launch_uncertain.set()
+    if primary_pid is None:
+        launch_inflight.set()
+    if deadline is not None:
+        deadline.cancel()
 
 
 def has_spawn_gating_watchdog(version: Any) -> bool:
@@ -651,6 +671,7 @@ def main() -> int:
     primary_deadline_at: float | None = None
     primary_ready = threading.Event()
     primary_launch_inflight = threading.Event()
+    primary_launch_uncertain = threading.Event()
     primary_deadline_expired = threading.Event()
     primary_cleanup_done = threading.Event()
     spawn_gating_lost = threading.Event()
@@ -902,6 +923,14 @@ def main() -> int:
 
     def expire_primary_spawn(pid: int | None) -> None:
         nonlocal primary_terminated, primary_spawn_error
+        if primary_launch_uncertain.is_set():
+            emit(
+                "primary_spawn_deadline_expired_with_uncertain_launch",
+                pid=pid,
+                action="keep-spawn-gating-active",
+            )
+            primary_cleanup_done.set()
+            return
         try:
             primary_deadline_expired.set()
             primary_spawn_error = (
@@ -921,6 +950,8 @@ def main() -> int:
                 nonlocal primary_terminated
                 if shutting_down.is_set() or primary_terminated:
                     return primary_terminated
+                if primary_launch_uncertain.is_set():
+                    return True
                 current_pid = primary_pid
                 terminated = False
                 force_stopped = False
@@ -965,6 +996,8 @@ def main() -> int:
                 stop_event=shutting_down,
             )
             if not primary_terminated and not shutting_down.is_set():
+                if primary_launch_uncertain.is_set():
+                    return
                 emit(
                     "primary_process_termination_retry_deadline_expired",
                     pid=primary_pid,
@@ -1160,12 +1193,18 @@ def main() -> int:
                 is_primary = pid == primary_pid
                 if (
                     not is_primary
-                    and primary_launch_inflight.is_set()
-                    and is_primary_package_process(args.package, identifier)
+                    and is_pending_primary_spawn(
+                        args.package, identifier, primary_launch_inflight
+                    )
                 ):
                     primary_pid = pid
                     primary_launch_inflight.clear()
                     is_primary = True
+                    primary_ready.clear()
+                    primary_spawn_error = None
+                    primary_protection_ready = False
+                    primary_resumed = False
+                    primary_terminated = False
                     emit(
                         primary_spawn_event_name or "frida_spawned_pid",
                         pid=pid,
@@ -1189,6 +1228,7 @@ def main() -> int:
                         primary_protection_ready = True
                         primary_resumed = resumed
                         primary_spawn_error = None if resumed else "could not resume the protected process"
+                        primary_launch_uncertain.clear()
                         primary_ready.set()
                     continue
                 source_name = (
@@ -1200,7 +1240,11 @@ def main() -> int:
                     pid,
                     identifier,
                     source_name,
-                    startup_deadline=primary_deadline_at if is_primary else None,
+                    startup_deadline=(
+                        primary_deadline_at
+                        if is_primary and not primary_launch_uncertain.is_set()
+                        else None
+                    ),
                 )
                 process_deadline = take_gate_deadline(pid)
                 if protection_ready and process_deadline is not None:
@@ -1217,6 +1261,7 @@ def main() -> int:
                         primary_protection_ready = True
                         primary_resumed = resumed
                         primary_spawn_error = None if resumed else "could not resume the protected process"
+                        primary_launch_uncertain.clear()
                         primary_ready.set()
                 else:
                     terminated = terminate_gated_process(
@@ -1242,6 +1287,7 @@ def main() -> int:
                     if is_primary:
                         primary_terminated = terminated or package_stopped
                         primary_spawn_error = "primary process protection did not become ready"
+                        primary_launch_uncertain.clear()
                         primary_ready.set()
             except Exception as error:
                 emit("spawn_worker_error", pid=pid, error=str(error))
@@ -1265,6 +1311,7 @@ def main() -> int:
                 if pid == primary_pid:
                     primary_terminated = terminated or package_stopped
                     primary_spawn_error = str(error)
+                    primary_launch_uncertain.clear()
                     primary_ready.set()
             finally:
                 spawn_events.task_done()
@@ -1275,7 +1322,7 @@ def main() -> int:
             worker.start()
             worker_started = True
 
-    def start_guarded_spawn(source_name: str, event_name: str) -> int:
+    def start_guarded_spawn(source_name: str, event_name: str) -> int | None:
         nonlocal primary_pid, primary_resumed, primary_protection_ready
         nonlocal primary_terminated
         nonlocal primary_spawn_source_name, primary_spawn_event_name
@@ -1291,6 +1338,8 @@ def main() -> int:
         primary_spawn_event_name = event_name
         primary_spawn_error = None
         primary_ready.clear()
+        primary_launch_inflight.clear()
+        primary_launch_uncertain.clear()
         primary_deadline_expired.clear()
         primary_cleanup_done.clear()
         if spawn_gating_lost.is_set():
@@ -1329,9 +1378,34 @@ def main() -> int:
             )
             emit("android_package_launch_requested", package=args.package)
         except Exception as error:
-            primary_launch_inflight.clear()
-            if primary_deadline is not None:
-                primary_deadline.cancel()
+            if (
+                primary_pid is not None
+                and primary_protection_ready
+                and primary_resumed
+            ):
+                emit(
+                    "launch_command_failed_after_primary_was_protected",
+                    pid=primary_pid,
+                    error=str(error),
+                )
+                if primary_deadline is not None:
+                    primary_deadline.cancel()
+                primary_deadline = None
+                primary_deadline_at = None
+                return primary_pid
+            preserve_uncertain_primary_launch(
+                primary_launch_inflight,
+                primary_launch_uncertain,
+                primary_pid,
+                primary_deadline,
+            )
+            primary_deadline = None
+            primary_deadline_at = None
+            emit(
+                "primary_launch_outcome_uncertain_guard_retained",
+                package=args.package,
+                error=str(error),
+            )
             try:
                 adb_force_stop(args.adb, args.device, args.package, timeout=0.75)
                 emit("primary_package_force_stopped_after_launch_error")
@@ -1340,13 +1414,7 @@ def main() -> int:
                     "primary_package_force_stop_after_launch_error_failed",
                     error=str(force_stop_error),
                 )
-            if primary_deadline_expired.is_set():
-                primary_cleanup_done.wait(
-                    PRIMARY_TERMINATION_RETRY_WINDOW_SECONDS + 1.0
-                )
-            raise RuntimeError(
-                f"could not launch {args.package} under Frida spawn gating: {error}"
-            ) from error
+            return None
 
         while not primary_ready.wait(0.2):
             if spawn_gating_lost.is_set():
@@ -1358,7 +1426,19 @@ def main() -> int:
             ):
                 break
         if not primary_ready.is_set():
-            primary_launch_inflight.clear()
+            preserve_uncertain_primary_launch(
+                primary_launch_inflight,
+                primary_launch_uncertain,
+                primary_pid,
+                primary_deadline,
+            )
+            primary_deadline = None
+            primary_deadline_at = None
+            emit(
+                "primary_spawn_not_observed_guard_retained",
+                package=args.package,
+                launch_still_inflight=primary_launch_inflight.is_set(),
+            )
             if primary_pid is not None and not terminate_gated_process(
                 primary_pid, "primary process protection wait expired"
             ):
@@ -1368,16 +1448,25 @@ def main() -> int:
                     adb_force_stop(args.adb, args.device, args.package, timeout=0.75)
                 except Exception as error:
                     emit("primary_process_force_stop_error", error=str(error))
-            raise RuntimeError(
-                f"timed out waiting for a protected main process for {args.package}"
-            )
+            return None
         if spawn_gating_lost.is_set():
             raise RuntimeError("Frida device spawn gating was disabled unexpectedly")
         if primary_spawn_error is not None:
-            if primary_deadline_expired.is_set():
-                primary_cleanup_done.wait(
-                    PRIMARY_TERMINATION_RETRY_WINDOW_SECONDS + 1.0
+            if primary_pid is None:
+                preserve_uncertain_primary_launch(
+                    primary_launch_inflight,
+                    primary_launch_uncertain,
+                    primary_pid,
+                    primary_deadline,
                 )
+                primary_deadline = None
+                primary_deadline_at = None
+                emit(
+                    "primary_spawn_failed_guard_retained",
+                    package=args.package,
+                    error=primary_spawn_error,
+                )
+                return None
             if primary_pid is not None:
                 terminated = terminate_gated_process(
                     primary_pid, "primary process protection failed"
@@ -1389,18 +1478,27 @@ def main() -> int:
                     except Exception as error:
                         emit("primary_process_force_stop_error", error=str(error))
                 primary_terminated = primary_terminated or terminated
-            raise RuntimeError(primary_spawn_error)
+            emit(
+                "primary_process_protection_failed_guard_retained",
+                pid=primary_pid,
+                error=primary_spawn_error,
+            )
+            return None
         if primary_pid is None or not primary_protection_ready or not primary_resumed:
             if primary_pid is not None and not terminate_gated_process(
                 primary_pid, "primary process did not reach resumed ready state"
             ):
                 adb_force_stop(args.adb, args.device, args.package, timeout=0.75)
-            raise RuntimeError("guarded package launch did not reach a resumed ready state")
+            emit(
+                "guarded_package_launch_not_ready_guard_retained",
+                pid=primary_pid,
+            )
+            return None
         if primary_deadline is not None:
             primary_deadline.cancel()
         return primary_pid
 
-    def fallback_to_guarded_spawn(old_pid: int | None, reason: str) -> int:
+    def fallback_to_guarded_spawn(old_pid: int | None, reason: str) -> int | None:
         nonlocal primary_pid, primary_resumed, primary_protection_ready
         nonlocal primary_terminated
         emit(
@@ -1589,14 +1687,24 @@ def main() -> int:
             attached_pids=sorted(sessions),
             device_spawn_gating=spawn_gating_complete,
             target_child_gating_pids=sorted(child_gating_sessions),
-            instruction="Press Ctrl-C to detach the guard",
+            primary_launch_inflight=primary_launch_inflight.is_set(),
+            primary_launch_uncertain=primary_launch_uncertain.is_set(),
+            instruction=(
+                "Launch outcome is uncertain; guard remains active for a late app spawn. "
+                "Press Ctrl-C to stop the guard."
+                if primary_launch_uncertain.is_set()
+                else "Press Ctrl-C to detach the guard"
+            ),
         )
         while True:
             if spawn_gating_lost.is_set():
                 raise RuntimeError("Frida device spawn gating was disabled unexpectedly")
             time.sleep(1)
     except KeyboardInterrupt:
-        emit("guard_stopping")
+        emit(
+            "guard_stopping",
+            primary_launch_uncertain=primary_launch_uncertain.is_set(),
+        )
     except Exception as error:
         emit("guard_error", error=str(error))
         if not spawn_gating_complete:

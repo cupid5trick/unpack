@@ -18,8 +18,10 @@ from frida_guard import (
     extraction_hook_report_ready,
     frida_device_kill,
     has_spawn_gating_watchdog,
-    is_primary_package_process,
     is_package_process,
+    is_pending_primary_spawn,
+    is_primary_package_process,
+    preserve_uncertain_primary_launch,
     process_identity,
     requires_spawn_gate_deadline,
     retry_until,
@@ -39,6 +41,38 @@ class GatedPackageLaunchTests(unittest.TestCase):
             is_primary_package_process("com.example.app", "com.example.app:push")
         )
         self.assertFalse(is_primary_package_process("com.example.app", None))
+
+    def test_late_main_spawn_remains_primary_while_launch_is_uncertain(self) -> None:
+        launch_inflight = threading.Event()
+        launch_uncertain = threading.Event()
+        preserve_uncertain_primary_launch(
+            launch_inflight, launch_uncertain, None, None
+        )
+
+        self.assertTrue(launch_inflight.is_set())
+        self.assertTrue(launch_uncertain.is_set())
+        self.assertTrue(
+            is_pending_primary_spawn(
+                "com.example.app", "com.example.app", launch_inflight
+            )
+        )
+        self.assertFalse(
+            is_pending_primary_spawn(
+                "com.example.app", "com.example.app:push", launch_inflight
+            )
+        )
+
+    def test_uncertain_spawn_does_not_clear_known_primary_classification(self) -> None:
+        launch_inflight = threading.Event()
+        launch_uncertain = threading.Event()
+        deadline = Mock()
+        preserve_uncertain_primary_launch(
+            launch_inflight, launch_uncertain, 123, deadline
+        )
+
+        self.assertFalse(launch_inflight.is_set())
+        self.assertTrue(launch_uncertain.is_set())
+        deadline.cancel.assert_called_once_with()
 
     def test_launches_package_through_android_monkey(self) -> None:
         with patch(
