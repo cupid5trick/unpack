@@ -1,14 +1,22 @@
 from __future__ import annotations
 
+import shlex
 import subprocess
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 from frida_guard import (
+    SpawnGateDeadline,
+    adb_kill_target_process,
+    adb_kill_target_processes,
+    connect_spawn_gating_disabled,
     enable_device_spawn_gating,
     extraction_hook_report_ready,
+    has_spawn_gating_watchdog,
     is_package_process,
     process_identity,
+    requires_spawn_gate_deadline,
     resume_process,
     seccomp_report_ready,
     suspend_process,
@@ -50,6 +58,24 @@ class DeviceSpawnGatingTests(unittest.TestCase):
         device.enable_spawn_gating.assert_called_once_with()
         device.attach.assert_not_called()
         device.enumerate_processes.assert_not_called()
+
+    def test_watchdog_signal_subscription_is_optional_on_older_frida(self) -> None:
+        device = Mock()
+        device.on.side_effect = ValueError("unknown signal")
+
+        with patch("frida_guard.emit") as emit:
+            self.assertFalse(connect_spawn_gating_disabled(device, Mock()))
+
+        emit.assert_called_once()
+        self.assertEqual(emit.call_args.args[0], "device_signal_unavailable")
+
+    def test_watchdog_signal_subscription_works_when_available(self) -> None:
+        device = Mock()
+        callback = Mock()
+
+        self.assertTrue(connect_spawn_gating_disabled(device, callback))
+
+        device.on.assert_called_once_with("spawn-gating-disabled", callback)
 
     def test_device_gating_failure_aborts_with_context(self) -> None:
         device = Mock()
@@ -144,6 +170,63 @@ class ProcessResumeTests(unittest.TestCase):
         ):
             resume_process("adb", "device", 123, identity)
         signal.assert_called_once_with("adb", "device", 123, "CONT")
+
+
+class SpawnGateDeadlineTests(unittest.TestCase):
+    def test_deadline_can_be_completed_before_expiry(self) -> None:
+        expired = Mock()
+        deadline = SpawnGateDeadline(60, expired)
+
+        self.assertTrue(deadline.finish())
+        expired.assert_not_called()
+
+    def test_expired_deadline_cannot_be_marked_ready(self) -> None:
+        expired = Mock()
+        deadline = SpawnGateDeadline(0.01, expired)
+        time.sleep(0.05)
+
+        self.assertFalse(deadline.finish())
+        expired.assert_called_once()
+
+    def test_frida_watchdog_version_boundary(self) -> None:
+        self.assertFalse(has_spawn_gating_watchdog("16.7.19"))
+        self.assertFalse(has_spawn_gating_watchdog("17.15.2"))
+        self.assertTrue(has_spawn_gating_watchdog("17.16.0"))
+        self.assertTrue(has_spawn_gating_watchdog("17.27.6"))
+
+    def test_short_deadline_only_applies_to_unsolicited_device_spawns(self) -> None:
+        self.assertTrue(requires_spawn_gate_deadline("device-spawn-gating", True))
+        self.assertFalse(requires_spawn_gate_deadline("frida-device-spawn-gating", True))
+        self.assertFalse(requires_spawn_gate_deadline("target-child-gating", True))
+        self.assertFalse(requires_spawn_gate_deadline("device-spawn-gating", False))
+
+    def test_deadline_pid_kill_checks_the_package_cmdline_on_device(self) -> None:
+        completed = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        with patch("frida_guard.subprocess.run", return_value=completed) as run:
+            adb_kill_target_process("adb", "device", 123, "com.example.app", 1.5)
+
+        command = run.call_args.args[0][-1]
+        self.assertIn("for pid in 123", command)
+        self.assertIn("/proc/$pid/cmdline", command)
+        self.assertIn("com.example.app", command)
+        self.assertIn('kill -KILL "$pid"', command)
+        self.assertEqual(run.call_args.kwargs["timeout"], 1.5)
+
+    def test_deadline_batch_kill_checks_each_pid_and_shell_syntax(self) -> None:
+        completed = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        with patch("frida_guard.subprocess.run", return_value=completed) as run:
+            adb_kill_target_processes(
+                "adb", "device", [321, 123, 321], "com.example.app", 1.5
+            )
+
+        command = run.call_args.args[0][-1]
+        remote_script = shlex.split(command)[2]
+        subprocess.run(["sh", "-n", "-c", remote_script], check=True)
+        self.assertIn("for pid in 123 321", remote_script)
+        self.assertIn("/proc/$pid/cmdline", remote_script)
+        self.assertIn('"$package"|"$package":*|"$package "*', remote_script)
+        self.assertIn('kill -KILL "$pid"', remote_script)
+        self.assertEqual(run.call_args.kwargs["timeout"], 1.5)
 
 
 class SeccompReportTests(unittest.TestCase):
