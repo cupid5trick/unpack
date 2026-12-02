@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from frida_guard import (
+    BoundedCall,
     SpawnGateDeadline,
     adb_kill_target_process,
     adb_kill_target_processes,
@@ -26,6 +27,58 @@ from frida_guard import (
     suspend_process,
     terminate_pending_target_spawns,
 )
+
+
+class BoundedCallTests(unittest.TestCase):
+    def test_completed_call_returns_result_without_late_cleanup(self) -> None:
+        cleanup = Mock()
+        call = BoundedCall(lambda: 42, cleanup)
+        call.start()
+
+        completed, result, error = call.wait(1)
+
+        self.assertTrue(completed)
+        self.assertEqual(result, 42)
+        self.assertIsNone(error)
+        cleanup.assert_not_called()
+
+    def test_timed_out_call_runs_cleanup_when_result_arrives_late(self) -> None:
+        release = threading.Event()
+        cleanup = Mock()
+
+        def return_late() -> int:
+            release.wait()
+            return 42
+
+        call = BoundedCall(return_late, cleanup)
+        call.start()
+
+        completed, result, error = call.wait(0.01)
+        self.assertFalse(completed)
+        self.assertIsNone(result)
+        self.assertIsNone(error)
+
+        release.set()
+        self.assertTrue(call.wait_for_completion(1))
+        self.assertTrue(call.wait_for_late_cleanup(1))
+        cleanup.assert_called_once_with(42, None)
+
+    def test_timed_out_call_passes_late_exception_to_cleanup(self) -> None:
+        release = threading.Event()
+        cleanup = Mock()
+
+        def fail_late() -> int:
+            release.wait()
+            raise RuntimeError("spawn failed")
+
+        call = BoundedCall(fail_late, cleanup)
+        call.start()
+        self.assertFalse(call.wait(0.01)[0])
+
+        release.set()
+        self.assertTrue(call.wait_for_late_cleanup(1))
+        self.assertIsInstance(cleanup.call_args.args[1], RuntimeError)
+        self.assertEqual(str(cleanup.call_args.args[1]), "spawn failed")
 
 
 class ProcessIdentityTests(unittest.TestCase):
