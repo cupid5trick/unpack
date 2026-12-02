@@ -26,7 +26,12 @@ from typing import Any
 FRIDA_SPAWN_GATING_WATCHDOG_SECONDS = 8.0
 TARGET_SPAWN_PROTECTION_DEADLINE_SECONDS = 4.0
 PRIMARY_SPAWN_PROTECTION_DEADLINE_SECONDS = 7.0
-FRIDA_WATCHDOG_SAFETY_MARGIN_SECONDS = 1.0
+FRIDA_WATCHDOG_SAFETY_MARGIN_SECONDS = 1.5
+FRIDA_KILL_WORKER_LIMIT = 4
+
+_frida_kill_slots = threading.BoundedSemaphore(FRIDA_KILL_WORKER_LIMIT)
+_frida_kill_lock = threading.Lock()
+_frida_kill_inflight: set[tuple[int, int]] = set()
 
 
 def emit(event: str, **fields: Any) -> None:
@@ -213,8 +218,28 @@ def frida_device_kill(
     """Bound a Frida RPC kill so a stuck transport cannot consume the watchdog margin."""
     if timeout <= 0:
         return False, "Frida kill deadline elapsed before the request started"
+    worker_key = (id(device), pid)
+    with _frida_kill_lock:
+        if worker_key in _frida_kill_inflight:
+            return False, f"Frida kill {pid} is already in progress"
+        if not _frida_kill_slots.acquire(blocking=False):
+            return False, "Frida kill worker limit reached"
+        _frida_kill_inflight.add(worker_key)
+
     completed = threading.Event()
     outcome: dict[str, Any] = {}
+    release_lock = threading.Lock()
+    slot_released = False
+
+    def release_slot() -> None:
+        nonlocal slot_released
+        with release_lock:
+            if slot_released:
+                return
+            slot_released = True
+        with _frida_kill_lock:
+            _frida_kill_inflight.discard(worker_key)
+        _frida_kill_slots.release()
 
     def kill() -> None:
         try:
@@ -223,9 +248,19 @@ def frida_device_kill(
         except Exception as error:
             outcome["error"] = str(error)
         finally:
+            release_slot()
             completed.set()
 
-    threading.Thread(target=kill, name=f"frida-kill-{pid}", daemon=True).start()
+    worker: threading.Thread | None = None
+    try:
+        worker = threading.Thread(
+            target=kill, name=f"frida-kill-{pid}", daemon=True
+        )
+        worker.start()
+    except Exception as error:
+        if worker is None or not worker.is_alive():
+            release_slot()
+        return False, f"could not start Frida kill worker for {pid}: {error}"
     if not completed.wait(timeout):
         return False, f"Frida kill {pid} timed out after {timeout:.2f}s"
     if outcome.get("succeeded"):
@@ -249,16 +284,21 @@ def terminate_pending_target_spawns(
 
     failures: list[str] = []
     frida_killed: list[int] = []
+    remaining_pids = len(safe_pids)
     for pid in safe_pids:
-        remaining = (
-            timeout
-            if deadline is None
-            else min(timeout, deadline - time.monotonic())
-        )
+        if deadline is None:
+            remaining = timeout
+        else:
+            fallback_reserve = 2 * timeout
+            frida_budget = max(
+                0.0, deadline - time.monotonic() - fallback_reserve
+            )
+            remaining = min(timeout, frida_budget / remaining_pids)
         if remaining <= 0:
             failures.append("watchdog safety deadline elapsed before all Frida kills")
             break
         killed, error = frida_device_kill(device, pid, remaining)
+        remaining_pids -= 1
         if killed:
             frida_killed.append(pid)
         else:
@@ -547,6 +587,7 @@ def main() -> int:
     primary_deadline: SpawnGateDeadline | None = None
     primary_deadline_at: float | None = None
     primary_ready = threading.Event()
+    primary_spawn_inflight = threading.Event()
     spawn_gating_lost = threading.Event()
     shutting_down = threading.Event()
     spawn_gating_complete = False
@@ -684,17 +725,16 @@ def main() -> int:
 
     def terminate_gated_process(pid: int, reason: str) -> bool:
         """Keep a failed gated process from running without protection."""
-        try:
-            device.kill(pid)
+        killed, frida_error = frida_device_kill(device, pid, timeout=0.75)
+        if killed:
             emit("unprotected_process_killed", pid=pid, reason=reason)
             return True
-        except Exception as frida_error:
-            emit(
-                "frida_kill_error",
-                pid=pid,
-                reason=reason,
-                error=str(frida_error),
-            )
+        emit(
+            "frida_kill_error",
+            pid=pid,
+            reason=reason,
+            error=frida_error,
+        )
         try:
             identity = process_identity(
                 args.adb, args.device, pid, timeout=0.75
@@ -739,25 +779,55 @@ def main() -> int:
             pid=pid,
             deadline_seconds=PRIMARY_SPAWN_PROTECTION_DEADLINE_SECONDS,
         )
-        terminated = False
-        if pid is not None:
-            terminated = terminate_gated_process(
-                pid, "primary process protection deadline expired"
-            )
-        if not terminated:
-            try:
-                adb_force_stop(
-                    args.adb, args.device, args.package, timeout=0.75
+
+        def retry_termination() -> None:
+            nonlocal primary_terminated
+            if shutting_down.is_set() or primary_terminated:
+                return
+            current_pid = primary_pid
+            terminated = False
+            force_stopped = False
+            if current_pid is not None:
+                terminated = terminate_gated_process(
+                    current_pid, "primary process protection deadline expired"
                 )
-                terminated = True
-                emit("primary_package_force_stopped_after_deadline", pid=pid)
-            except Exception as error:
-                emit(
-                    "primary_package_force_stop_after_deadline_failed",
-                    pid=pid,
-                    error=str(error),
+            if not terminated:
+                try:
+                    adb_force_stop(
+                        args.adb, args.device, args.package, timeout=0.75
+                    )
+                    force_stopped = True
+                    emit(
+                        "primary_package_force_stopped_after_deadline",
+                        pid=current_pid,
+                    )
+                except Exception as error:
+                    emit(
+                        "primary_package_force_stop_after_deadline_failed",
+                        pid=current_pid,
+                        error=str(error),
+                    )
+            if current_pid is None and primary_spawn_inflight.is_set():
+                # A successful force-stop can race with Frida completing its
+                # in-flight spawn request, so keep retrying until it returns.
+                primary_terminated = False
+            else:
+                primary_terminated = (
+                    primary_terminated or terminated or force_stopped
                 )
-        primary_terminated = terminated
+            if not primary_terminated and not shutting_down.is_set():
+                retry = threading.Timer(0.5, retry_termination)
+                retry.daemon = True
+                try:
+                    retry.start()
+                except Exception as error:
+                    emit(
+                        "primary_process_termination_retry_start_failed",
+                        pid=primary_pid,
+                        error=str(error),
+                    )
+
+        retry_termination()
 
     def protect_process(
         pid: int,
@@ -1059,7 +1129,11 @@ def main() -> int:
             PRIMARY_SPAWN_PROTECTION_DEADLINE_SECONDS,
             lambda: expire_primary_spawn(primary_pid),
         )
-        primary_pid = int(device.spawn(args.package))
+        primary_spawn_inflight.set()
+        try:
+            primary_pid = int(device.spawn(args.package))
+        finally:
+            primary_spawn_inflight.clear()
         if time.monotonic() >= primary_deadline_at:
             primary_deadline.finish()
             terminated = terminate_gated_process(

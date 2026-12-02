@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shlex
 import subprocess
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -14,6 +15,7 @@ from frida_guard import (
     connect_spawn_gating_disabled,
     enable_device_spawn_gating,
     extraction_hook_report_ready,
+    frida_device_kill,
     has_spawn_gating_watchdog,
     is_package_process,
     process_identity,
@@ -253,6 +255,46 @@ class SpawnGateDeadlineTests(unittest.TestCase):
         adb_kill.assert_not_called()
         force_stop.assert_not_called()
 
+    def test_timed_out_frida_kill_is_not_started_again_for_same_pid(self) -> None:
+        device = Mock()
+        blocked = threading.Event()
+        device.kill.side_effect = lambda _pid: blocked.wait()
+        try:
+            killed, error = frida_device_kill(device, 123, timeout=0.01)
+            self.assertFalse(killed)
+            self.assertIn("timed out", error or "")
+
+            killed, error = frida_device_kill(device, 123, timeout=0.01)
+            self.assertFalse(killed)
+            self.assertIn("already in progress", error or "")
+            device.kill.assert_called_once_with(123)
+        finally:
+            blocked.set()
+
+    def test_worker_start_failure_falls_back_to_adb_termination(self) -> None:
+        device = Mock()
+        with (
+            patch(
+                "frida_guard.threading.Thread.start",
+                side_effect=RuntimeError("thread limit reached"),
+            ),
+            patch(
+                "frida_guard.adb_kill_target_processes",
+                side_effect=RuntimeError("ADB PID kill unavailable"),
+            ),
+            patch("frida_guard.adb_force_stop") as force_stop,
+        ):
+            terminated, method, failures = terminate_pending_target_spawns(
+                device, "adb", "device", "com.example.app", [123], 0.75
+            )
+
+        self.assertTrue(terminated)
+        self.assertEqual(method, "adb-package-force-stop")
+        self.assertIn("could not start Frida kill worker", failures[0])
+        force_stop.assert_called_once_with(
+            "adb", "device", "com.example.app", timeout=0.75
+        )
+
     def test_deadline_retries_adb_force_stop_after_frida_and_pid_kill_fail(self) -> None:
         device = Mock()
         device.kill.side_effect = RuntimeError("Frida channel unavailable")
@@ -346,6 +388,44 @@ class SpawnGateDeadlineTests(unittest.TestCase):
         self.assertIsNone(method)
         self.assertLessEqual(adb_kill.call_args.args[-1], 0.2)
         self.assertLessEqual(force_stop.call_args.kwargs["timeout"], 0.2)
+
+    def test_multi_pid_frida_kills_reserve_time_for_adb_fallbacks(self) -> None:
+        device = Mock()
+        clock = [0.0]
+
+        def time_out_frida_kill(_device: object, _pid: int, timeout: float):
+            clock[0] += timeout
+            return False, "Frida channel unavailable"
+
+        with (
+            patch(
+                "frida_guard.frida_device_kill",
+                side_effect=time_out_frida_kill,
+            ) as frida_kill,
+            patch("frida_guard.time.monotonic", side_effect=lambda: clock[0]),
+            patch(
+                "frida_guard.adb_kill_target_processes",
+                side_effect=RuntimeError("ADB PID kill unavailable"),
+            ),
+            patch("frida_guard.adb_force_stop") as force_stop,
+        ):
+            terminated, method, _ = terminate_pending_target_spawns(
+                device,
+                "adb",
+                "device",
+                "com.example.app",
+                [123, 124, 125],
+                0.75,
+                deadline=2.0,
+            )
+
+        self.assertTrue(terminated)
+        self.assertEqual(method, "adb-package-force-stop")
+        self.assertEqual(frida_kill.call_count, 3)
+        self.assertTrue(
+            all(call.args[2] <= 0.75 / 3 for call in frida_kill.call_args_list)
+        )
+        force_stop.assert_called_once()
 
 
 class SeccompReportTests(unittest.TestCase):
