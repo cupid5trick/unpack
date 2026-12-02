@@ -74,6 +74,22 @@ def preserve_uncertain_primary_launch(
         deadline.cancel()
 
 
+def uncertain_launch_recovery_owner(primary_pid: int | None) -> str:
+    """Choose who owns recovery while the launch result remains uncertain."""
+    return "spawn-worker" if primary_pid is not None else "device-spawn-gating"
+
+
+def primary_deadline_cleanup_action(
+    primary_pid: int | None, launch_inflight: bool
+) -> str:
+    """Avoid package-wide cleanup while an Android launch can still arrive."""
+    if primary_pid is not None:
+        return "terminate-known-pid"
+    if launch_inflight:
+        return "wait-for-spawn-event"
+    return "force-stop-package"
+
+
 def has_spawn_gating_watchdog(version: Any) -> bool:
     match = re.match(r"^(\d+)\.(\d+)", str(version or ""))
     if match is None:
@@ -955,13 +971,16 @@ def main() -> int:
                 current_pid = primary_pid
                 terminated = False
                 force_stopped = False
-                if current_pid is not None:
+                cleanup_action = primary_deadline_cleanup_action(
+                    current_pid, primary_launch_inflight.is_set()
+                )
+                if cleanup_action == "terminate-known-pid":
                     terminated = terminate_gated_process(
                         current_pid,
                         "primary process protection deadline expired",
                         deadline=termination_deadline,
                     )
-                if not terminated:
+                elif cleanup_action == "force-stop-package":
                     timeout = bounded_wait_seconds(0.75, termination_deadline)
                     try:
                         if timeout > 0:
@@ -979,9 +998,14 @@ def main() -> int:
                             pid=current_pid,
                             error=str(error),
                         )
+                else:
+                    emit(
+                        "primary_deadline_cleanup_deferred_for_launch",
+                        action=cleanup_action,
+                    )
                 if current_pid is None and primary_launch_inflight.is_set():
-                    # The gated main process may not have reached the spawn
-                    # callback yet; keep force-stopping until it does.
+                    # A late main-process spawn may still arrive; keep gating
+                    # armed rather than cancelling the pending launch.
                     primary_terminated = False
                 else:
                     primary_terminated = (
@@ -997,6 +1021,12 @@ def main() -> int:
             )
             if not primary_terminated and not shutting_down.is_set():
                 if primary_launch_uncertain.is_set():
+                    return
+                if primary_launch_inflight.is_set():
+                    emit(
+                        "primary_process_termination_retry_deferred_for_launch",
+                        retry_window_seconds=PRIMARY_TERMINATION_RETRY_WINDOW_SECONDS,
+                    )
                     return
                 emit(
                     "primary_process_termination_retry_deadline_expired",
@@ -1404,16 +1434,10 @@ def main() -> int:
             emit(
                 "primary_launch_outcome_uncertain_guard_retained",
                 package=args.package,
+                pid=primary_pid,
+                recovery_owner=uncertain_launch_recovery_owner(primary_pid),
                 error=str(error),
             )
-            try:
-                adb_force_stop(args.adb, args.device, args.package, timeout=0.75)
-                emit("primary_package_force_stopped_after_launch_error")
-            except Exception as force_stop_error:
-                emit(
-                    "primary_package_force_stop_after_launch_error_failed",
-                    error=str(force_stop_error),
-                )
             return None
 
         while not primary_ready.wait(0.2):
@@ -1437,17 +1461,10 @@ def main() -> int:
             emit(
                 "primary_spawn_not_observed_guard_retained",
                 package=args.package,
+                pid=primary_pid,
                 launch_still_inflight=primary_launch_inflight.is_set(),
+                recovery_owner=uncertain_launch_recovery_owner(primary_pid),
             )
-            if primary_pid is not None and not terminate_gated_process(
-                primary_pid, "primary process protection wait expired"
-            ):
-                adb_force_stop(args.adb, args.device, args.package, timeout=0.75)
-            elif primary_pid is None:
-                try:
-                    adb_force_stop(args.adb, args.device, args.package, timeout=0.75)
-                except Exception as error:
-                    emit("primary_process_force_stop_error", error=str(error))
             return None
         if spawn_gating_lost.is_set():
             raise RuntimeError("Frida device spawn gating was disabled unexpectedly")
@@ -1691,7 +1708,8 @@ def main() -> int:
             primary_launch_uncertain=primary_launch_uncertain.is_set(),
             instruction=(
                 "Launch outcome is uncertain; guard remains active for a late app spawn. "
-                "Press Ctrl-C to stop the guard."
+                "Ctrl-C waits for that launch to resolve; press Ctrl-C again "
+                "to force teardown."
                 if primary_launch_uncertain.is_set()
                 else "Press Ctrl-C to detach the guard"
             ),
@@ -1718,6 +1736,28 @@ def main() -> int:
                 )
         return 1
     finally:
+        if primary_launch_uncertain.is_set():
+            emit(
+                "guard_shutdown_deferred_for_uncertain_launch",
+                package=args.package,
+                pid=primary_pid,
+                recovery_owner=uncertain_launch_recovery_owner(primary_pid),
+                instruction=(
+                    "waiting for the gated launch to resolve; press Ctrl-C "
+                    "again to force teardown"
+                ),
+            )
+        while primary_launch_uncertain.is_set():
+            try:
+                time.sleep(0.5)
+            except KeyboardInterrupt:
+                emit(
+                    "guard_shutdown_forced_with_uncertain_launch",
+                    package=args.package,
+                    pid=primary_pid,
+                    warning="pending launch may run without hooks after teardown",
+                )
+                break
         shutting_down.set()
         if primary_deadline is not None:
             primary_deadline.cancel()

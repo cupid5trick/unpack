@@ -21,6 +21,7 @@ from frida_guard import (
     is_package_process,
     is_pending_primary_spawn,
     is_primary_package_process,
+    primary_deadline_cleanup_action,
     preserve_uncertain_primary_launch,
     process_identity,
     requires_spawn_gate_deadline,
@@ -29,6 +30,7 @@ from frida_guard import (
     seccomp_report_ready,
     suspend_process,
     terminate_pending_target_spawns,
+    uncertain_launch_recovery_owner,
 )
 
 
@@ -73,6 +75,23 @@ class GatedPackageLaunchTests(unittest.TestCase):
         self.assertFalse(launch_inflight.is_set())
         self.assertTrue(launch_uncertain.is_set())
         deadline.cancel.assert_called_once_with()
+
+    def test_uncertain_launch_recovery_stays_with_observed_spawn_worker(self) -> None:
+        self.assertEqual(uncertain_launch_recovery_owner(123), "spawn-worker")
+        self.assertEqual(
+            uncertain_launch_recovery_owner(None), "device-spawn-gating"
+        )
+
+    def test_deadline_cleanup_waits_for_a_launch_that_can_still_arrive(self) -> None:
+        self.assertEqual(
+            primary_deadline_cleanup_action(None, True), "wait-for-spawn-event"
+        )
+        self.assertEqual(
+            primary_deadline_cleanup_action(123, True), "terminate-known-pid"
+        )
+        self.assertEqual(
+            primary_deadline_cleanup_action(None, False), "force-stop-package"
+        )
 
     def test_launches_package_through_android_monkey(self) -> None:
         with patch(
