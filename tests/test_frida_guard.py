@@ -79,6 +79,26 @@ class GatedPackageLaunchTests(unittest.TestCase):
         self.assertTrue(launch_uncertain.is_set())
         deadline.cancel.assert_called_once_with()
 
+    def test_resolved_launch_error_does_not_restore_uncertain_state(self) -> None:
+        launch_inflight = threading.Event()
+        launch_uncertain = threading.Event()
+        resolution_complete = threading.Event()
+        deadline = Mock()
+        resolution_complete.set()
+
+        preserved = preserve_uncertain_primary_launch(
+            launch_inflight,
+            launch_uncertain,
+            123,
+            deadline,
+            resolution_complete,
+        )
+
+        self.assertFalse(preserved)
+        self.assertFalse(launch_inflight.is_set())
+        self.assertFalse(launch_uncertain.is_set())
+        deadline.cancel.assert_not_called()
+
     def test_interrupted_unresolved_launch_keeps_gating_classification(self) -> None:
         launch_inflight = threading.Event()
         launch_uncertain = threading.Event()
@@ -231,6 +251,9 @@ class GatedPackageLaunchTests(unittest.TestCase):
 
         self.assertFalse(snapshot_thread.is_alive())
         self.assertEqual(result, [(123, False)])
+        self.assertEqual(
+            primary_deadline_cleanup_action(*result[0]), "terminate-known-pid"
+        )
 
     def test_uncertain_launch_recovery_stays_with_observed_spawn_worker(self) -> None:
         self.assertEqual(uncertain_launch_recovery_owner(123), "spawn-worker")

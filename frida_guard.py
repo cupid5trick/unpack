@@ -65,13 +65,17 @@ def preserve_uncertain_primary_launch(
     launch_uncertain: threading.Event,
     primary_pid: int | None,
     deadline: SpawnGateDeadline | None,
-) -> None:
+    resolution_complete: threading.Event | None = None,
+) -> bool:
     """Keep spawn gating armed when Android may still deliver the main process."""
+    if resolution_complete is not None and resolution_complete.is_set():
+        return False
     launch_uncertain.set()
     if primary_pid is None:
         launch_inflight.set()
     if deadline is not None:
         deadline.cancel()
+    return True
 
 
 def preserve_interrupted_primary_launch(
@@ -95,10 +99,13 @@ def preserve_interrupted_primary_launch(
             or resolution_complete.is_set()
         ):
             return False
-        preserve_uncertain_primary_launch(
-            launch_inflight, launch_uncertain, current_pid, deadline
+        return preserve_uncertain_primary_launch(
+            launch_inflight,
+            launch_uncertain,
+            current_pid,
+            deadline,
+            resolution_complete,
         )
-        return True
 
 
 def primary_spawn_state_snapshot(
@@ -1496,35 +1503,56 @@ def main() -> int:
             )
             emit("android_package_launch_requested", package=args.package)
         except Exception as error:
-            if (
-                primary_pid is not None
-                and primary_protection_ready
-                and primary_resumed
-            ):
+            with primary_state_lock:
+                current_primary_pid = primary_pid
+                primary_resumed_after_error = (
+                    current_primary_pid is not None
+                    and primary_protection_ready
+                    and primary_resumed
+                )
+                launch_uncertain_preserved = False
+                if not primary_resumed_after_error:
+                    launch_uncertain_preserved = preserve_uncertain_primary_launch(
+                        primary_launch_inflight,
+                        primary_launch_uncertain,
+                        current_primary_pid,
+                        primary_deadline,
+                        primary_resolution_complete,
+                    )
+                primary_resolved_after_error = (
+                    not primary_resumed_after_error
+                    and not launch_uncertain_preserved
+                    and primary_resolution_complete.is_set()
+                )
+            if primary_resumed_after_error:
                 emit(
                     "launch_command_failed_after_primary_was_protected",
-                    pid=primary_pid,
+                    pid=current_primary_pid,
                     error=str(error),
                 )
                 if primary_deadline is not None:
                     primary_deadline.cancel()
                 primary_deadline = None
                 primary_deadline_at = None
-                return primary_pid
-            with primary_state_lock:
-                preserve_uncertain_primary_launch(
-                    primary_launch_inflight,
-                    primary_launch_uncertain,
-                    primary_pid,
-                    primary_deadline,
-                )
+                return current_primary_pid
             primary_deadline = None
             primary_deadline_at = None
+            if primary_resolved_after_error:
+                emit(
+                    "primary_launch_command_failed_after_resolution",
+                    package=args.package,
+                    pid=current_primary_pid,
+                    primary_terminated=primary_terminated,
+                    error=str(error),
+                )
+                return None
             emit(
                 "primary_launch_outcome_uncertain_guard_retained",
                 package=args.package,
-                pid=primary_pid,
-                recovery_owner=uncertain_launch_recovery_owner(primary_pid),
+                pid=current_primary_pid,
+                recovery_owner=uncertain_launch_recovery_owner(
+                    current_primary_pid
+                ),
                 error=str(error),
             )
             return None
