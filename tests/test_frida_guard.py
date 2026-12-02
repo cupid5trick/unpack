@@ -22,7 +22,9 @@ from frida_guard import (
     is_pending_primary_spawn,
     is_primary_package_process,
     primary_deadline_cleanup_action,
+    primary_spawn_error_snapshot,
     primary_spawn_state_snapshot,
+    preserve_timed_out_primary_launch,
     preserve_interrupted_primary_launch,
     preserve_uncertain_primary_launch,
     process_identity,
@@ -35,6 +37,24 @@ from frida_guard import (
     terminate_pending_target_spawns,
     uncertain_launch_recovery_owner,
 )
+
+
+class ObservedLock:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.entry_lock = threading.Lock()
+        self.entries = 0
+        self.second_entry = threading.Event()
+
+    def __enter__(self) -> None:
+        with self.entry_lock:
+            self.entries += 1
+            if self.entries == 2:
+                self.second_entry.set()
+        self.lock.acquire()
+
+    def __exit__(self, *_args: object) -> None:
+        self.lock.release()
 
 
 class GatedPackageLaunchTests(unittest.TestCase):
@@ -96,6 +116,117 @@ class GatedPackageLaunchTests(unittest.TestCase):
 
         self.assertFalse(preserved)
         self.assertFalse(launch_inflight.is_set())
+        self.assertFalse(launch_uncertain.is_set())
+        deadline.cancel.assert_not_called()
+
+    def test_error_snapshot_waits_for_locked_resolution_before_preserving_state(
+        self,
+    ) -> None:
+        state_lock = ObservedLock()
+        launch_inflight = threading.Event()
+        launch_uncertain = threading.Event()
+        resolution_complete = threading.Event()
+        deadline = Mock()
+        launch_inflight.set()
+        primary_pid: int | None = None
+        primary_error: str | None = None
+        worker_holds_lock = threading.Event()
+        release_worker = threading.Event()
+        result: list[tuple[int | None, str | None, bool, bool]] = []
+
+        def finish_primary_resolution() -> None:
+            nonlocal primary_error
+            with state_lock:
+                worker_holds_lock.set()
+                if not release_worker.wait(1):
+                    raise TimeoutError("worker state lock was not released")
+                primary_error = "primary process was terminated"
+                resolution_complete.set()
+
+        worker = threading.Thread(target=finish_primary_resolution)
+        worker.start()
+        self.assertTrue(worker_holds_lock.wait(1))
+
+        def capture_error_state() -> None:
+            result.append(
+                primary_spawn_error_snapshot(
+                    state_lock,
+                    lambda: primary_pid,
+                    lambda: primary_error,
+                    launch_inflight,
+                    launch_uncertain,
+                    resolution_complete,
+                    deadline,
+                )
+            )
+
+        snapshot = threading.Thread(target=capture_error_state)
+        snapshot.start()
+        self.assertTrue(state_lock.second_entry.wait(1))
+        release_worker.set()
+        worker.join(1)
+        snapshot.join(1)
+
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(snapshot.is_alive())
+        self.assertEqual(
+            result, [(None, "primary process was terminated", False, True)]
+        )
+        self.assertFalse(launch_uncertain.is_set())
+        deadline.cancel.assert_not_called()
+
+    def test_timeout_snapshot_rechecks_ready_after_worker_resolution(self) -> None:
+        state_lock = ObservedLock()
+        primary_ready = threading.Event()
+        launch_inflight = threading.Event()
+        launch_uncertain = threading.Event()
+        resolution_complete = threading.Event()
+        deadline = Mock()
+        launch_inflight.set()
+        primary_pid: int | None = None
+        worker_holds_lock = threading.Event()
+        release_worker = threading.Event()
+        result: list[tuple[bool, int | None, bool, bool, bool]] = []
+
+        def finish_primary_resolution() -> None:
+            nonlocal primary_pid
+            with state_lock:
+                worker_holds_lock.set()
+                if not release_worker.wait(1):
+                    raise TimeoutError("worker state lock was not released")
+                primary_pid = 123
+                launch_inflight.clear()
+                primary_ready.set()
+                resolution_complete.set()
+
+        worker = threading.Thread(target=finish_primary_resolution)
+        worker.start()
+        self.assertTrue(worker_holds_lock.wait(1))
+        self.assertFalse(primary_ready.is_set())
+
+        def capture_timeout_state() -> None:
+            result.append(
+                preserve_timed_out_primary_launch(
+                    state_lock,
+                    primary_ready,
+                    lambda: primary_pid,
+                    launch_inflight,
+                    launch_uncertain,
+                    resolution_complete,
+                    deadline,
+                )
+            )
+
+        snapshot = threading.Thread(target=capture_timeout_state)
+        snapshot.start()
+        self.assertTrue(state_lock.second_entry.wait(1))
+        release_worker.set()
+        worker.join(1)
+        snapshot.join(1)
+
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(snapshot.is_alive())
+        self.assertEqual(result, [(True, 123, False, True, False)])
         self.assertFalse(launch_uncertain.is_set())
         deadline.cancel.assert_not_called()
 
@@ -207,29 +338,29 @@ class GatedPackageLaunchTests(unittest.TestCase):
         deadline.cancel.assert_called_once_with()
 
     def test_spawn_snapshot_waits_for_atomic_pid_and_inflight_transition(self) -> None:
-        class BlockingLock:
-            def __init__(self) -> None:
-                self.entered = threading.Event()
-                self.release = threading.Event()
-
-            def __enter__(self) -> None:
-                self.entered.set()
-                if not self.release.wait(1):
-                    raise TimeoutError("snapshot lock was not released")
-
-            def __exit__(self, *_args: object) -> None:
-                return None
-
-        state_lock = BlockingLock()
+        state_lock = ObservedLock()
         launch_inflight = threading.Event()
         launch_inflight.set()
         pid: int | None = None
-        getter_called = threading.Event()
+        writer_holds_lock = threading.Event()
+        release_writer = threading.Event()
         result: list[tuple[int | None, bool]] = []
 
         def get_pid() -> int | None:
-            getter_called.set()
             return pid
+
+        def update_spawn_state() -> None:
+            nonlocal pid
+            with state_lock:
+                writer_holds_lock.set()
+                if not release_writer.wait(1):
+                    raise TimeoutError("spawn writer lock was not released")
+                pid = 123
+                launch_inflight.clear()
+
+        writer_thread = threading.Thread(target=update_spawn_state)
+        writer_thread.start()
+        self.assertTrue(writer_holds_lock.wait(1))
 
         snapshot_thread = threading.Thread(
             target=lambda: result.append(
@@ -239,16 +370,12 @@ class GatedPackageLaunchTests(unittest.TestCase):
             )
         )
         snapshot_thread.start()
-        self.assertTrue(state_lock.entered.wait(1))
-        self.assertFalse(getter_called.is_set())
-
-        # Complete the same transition as spawn_worker while the snapshot is
-        # blocked on the state lock.
-        pid = 123
-        launch_inflight.clear()
-        state_lock.release.set()
+        self.assertTrue(state_lock.second_entry.wait(1))
+        release_writer.set()
+        writer_thread.join(1)
         snapshot_thread.join(1)
 
+        self.assertFalse(writer_thread.is_alive())
         self.assertFalse(snapshot_thread.is_alive())
         self.assertEqual(result, [(123, False)])
         self.assertEqual(

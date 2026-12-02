@@ -118,6 +118,67 @@ def primary_spawn_state_snapshot(
         return primary_pid(), launch_inflight.is_set()
 
 
+def preserve_timed_out_primary_launch(
+    state_lock: Any,
+    primary_ready: threading.Event,
+    primary_pid: Callable[[], int | None],
+    launch_inflight: threading.Event,
+    launch_uncertain: threading.Event,
+    resolution_complete: threading.Event,
+    deadline: SpawnGateDeadline | None,
+) -> tuple[bool, int | None, bool, bool, bool]:
+    """Snapshot timeout state and preserve gating as one locked transition."""
+    with state_lock:
+        ready = primary_ready.is_set()
+        current_pid = primary_pid()
+        uncertainty_preserved = False
+        if not ready:
+            uncertainty_preserved = preserve_uncertain_primary_launch(
+                launch_inflight,
+                launch_uncertain,
+                current_pid,
+                deadline,
+                resolution_complete,
+            )
+        return (
+            ready,
+            current_pid,
+            uncertainty_preserved,
+            resolution_complete.is_set(),
+            launch_inflight.is_set(),
+        )
+
+
+def primary_spawn_error_snapshot(
+    state_lock: Any,
+    primary_pid: Callable[[], int | None],
+    primary_error: Callable[[], str | None],
+    launch_inflight: threading.Event,
+    launch_uncertain: threading.Event,
+    resolution_complete: threading.Event,
+    deadline: SpawnGateDeadline | None,
+) -> tuple[int | None, str | None, bool, bool]:
+    """Read a primary spawn error and preserve any unresolved launch atomically."""
+    with state_lock:
+        current_pid = primary_pid()
+        current_error = primary_error()
+        uncertainty_preserved = False
+        if current_error is not None and current_pid is None:
+            uncertainty_preserved = preserve_uncertain_primary_launch(
+                launch_inflight,
+                launch_uncertain,
+                current_pid,
+                deadline,
+                resolution_complete,
+            )
+        return (
+            current_pid,
+            current_error,
+            uncertainty_preserved,
+            not uncertainty_preserved and resolution_complete.is_set(),
+        )
+
+
 def uncertain_launch_recovery_owner(primary_pid: int | None) -> str:
     """Choose who owns recovery while the launch result remains uncertain."""
     return "spawn-worker" if primary_pid is not None else "device-spawn-gating"
@@ -1568,43 +1629,70 @@ def main() -> int:
             ):
                 break
         if not primary_ready.is_set():
-            with primary_state_lock:
-                preserve_uncertain_primary_launch(
-                    primary_launch_inflight,
-                    primary_launch_uncertain,
-                    primary_pid,
-                    primary_deadline,
-                )
-            primary_deadline = None
-            primary_deadline_at = None
-            emit(
-                "primary_spawn_not_observed_guard_retained",
-                package=args.package,
-                pid=primary_pid,
-                launch_still_inflight=primary_launch_inflight.is_set(),
-                recovery_owner=uncertain_launch_recovery_owner(primary_pid),
+            (
+                ready_after_wait,
+                current_primary_pid,
+                launch_uncertain_preserved,
+                primary_resolved_after_timeout,
+                launch_still_inflight,
+            ) = preserve_timed_out_primary_launch(
+                primary_state_lock,
+                primary_ready,
+                lambda: primary_pid,
+                primary_launch_inflight,
+                primary_launch_uncertain,
+                primary_resolution_complete,
+                primary_deadline,
             )
-            return None
-        if spawn_gating_lost.is_set():
-            raise RuntimeError("Frida device spawn gating was disabled unexpectedly")
-        with primary_state_lock:
-            current_primary_pid = primary_pid
-            current_primary_error = primary_spawn_error
-        if current_primary_error is not None:
-            if current_primary_pid is None:
-                with primary_state_lock:
-                    preserve_uncertain_primary_launch(
-                        primary_launch_inflight,
-                        primary_launch_uncertain,
-                        current_primary_pid,
-                        primary_deadline,
-                    )
+            if not ready_after_wait:
+                if not launch_uncertain_preserved and primary_deadline is not None:
+                    primary_deadline.cancel()
                 primary_deadline = None
                 primary_deadline_at = None
                 emit(
-                    "primary_spawn_failed_guard_retained",
+                    (
+                        "primary_spawn_not_observed_guard_retained"
+                        if launch_uncertain_preserved
+                        else "primary_spawn_not_observed_after_resolution"
+                    ),
+                    package=args.package,
+                    pid=current_primary_pid,
+                    launch_still_inflight=launch_still_inflight,
+                    resolution_complete=primary_resolved_after_timeout,
+                    recovery_owner=uncertain_launch_recovery_owner(
+                        current_primary_pid
+                    ),
+                )
+                return None
+        if spawn_gating_lost.is_set():
+            raise RuntimeError("Frida device spawn gating was disabled unexpectedly")
+        (
+            current_primary_pid,
+            current_primary_error,
+            launch_uncertain_preserved,
+            primary_resolved_after_error,
+        ) = primary_spawn_error_snapshot(
+            primary_state_lock,
+            lambda: primary_pid,
+            lambda: primary_spawn_error,
+            primary_launch_inflight,
+            primary_launch_uncertain,
+            primary_resolution_complete,
+            primary_deadline,
+        )
+        if current_primary_error is not None:
+            if current_primary_pid is None:
+                primary_deadline = None
+                primary_deadline_at = None
+                emit(
+                    (
+                        "primary_spawn_failed_guard_retained"
+                        if launch_uncertain_preserved
+                        else "primary_spawn_failed_after_resolution"
+                    ),
                     package=args.package,
                     error=current_primary_error,
+                    resolution_complete=primary_resolved_after_error,
                 )
                 return None
             if current_primary_pid is not None:
