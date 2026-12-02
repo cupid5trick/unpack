@@ -22,6 +22,7 @@ from frida_guard import (
     is_pending_primary_spawn,
     is_primary_package_process,
     primary_deadline_cleanup_action,
+    primary_spawn_state_snapshot,
     preserve_interrupted_primary_launch,
     preserve_uncertain_primary_launch,
     process_identity,
@@ -81,16 +82,17 @@ class GatedPackageLaunchTests(unittest.TestCase):
     def test_interrupted_unresolved_launch_keeps_gating_classification(self) -> None:
         launch_inflight = threading.Event()
         launch_uncertain = threading.Event()
-        primary_ready = threading.Event()
+        resolution_complete = threading.Event()
         deadline = Mock()
         launch_inflight.set()
 
         self.assertTrue(
             preserve_interrupted_primary_launch(
+                threading.RLock(),
                 launch_inflight,
                 launch_uncertain,
-                primary_ready,
-                None,
+                lambda: None,
+                resolution_complete,
                 deadline,
             )
         )
@@ -98,20 +100,66 @@ class GatedPackageLaunchTests(unittest.TestCase):
         self.assertTrue(launch_uncertain.is_set())
         deadline.cancel.assert_called_once_with()
 
-    def test_interrupted_launch_does_not_defer_after_primary_is_ready(self) -> None:
+    def test_timeout_wakeup_does_not_claim_launch_resolution(self) -> None:
         launch_inflight = threading.Event()
         launch_uncertain = threading.Event()
         primary_ready = threading.Event()
+        resolution_complete = threading.Event()
         deadline = Mock()
         launch_inflight.set()
+        # expire_primary_spawn sets primary_ready before it attempts cleanup.
         primary_ready.set()
+
+        self.assertTrue(
+            preserve_interrupted_primary_launch(
+                threading.RLock(),
+                launch_inflight,
+                launch_uncertain,
+                lambda: None,
+                resolution_complete,
+                deadline,
+            )
+        )
+        self.assertTrue(launch_inflight.is_set())
+        self.assertTrue(launch_uncertain.is_set())
+        deadline.cancel.assert_called_once_with()
+
+    def test_ready_event_with_unresolved_pid_keeps_gating(self) -> None:
+        launch_inflight = threading.Event()
+        launch_uncertain = threading.Event()
+        primary_ready = threading.Event()
+        resolution_complete = threading.Event()
+        deadline = Mock()
+        primary_ready.set()
+
+        self.assertTrue(
+            preserve_interrupted_primary_launch(
+                threading.RLock(),
+                launch_inflight,
+                launch_uncertain,
+                lambda: 123,
+                resolution_complete,
+                deadline,
+            )
+        )
+        self.assertTrue(launch_uncertain.is_set())
+        deadline.cancel.assert_called_once_with()
+
+    def test_resolved_primary_does_not_defer_shutdown(self) -> None:
+        launch_inflight = threading.Event()
+        launch_uncertain = threading.Event()
+        resolution_complete = threading.Event()
+        deadline = Mock()
+        launch_inflight.set()
+        resolution_complete.set()
 
         self.assertFalse(
             preserve_interrupted_primary_launch(
+                threading.RLock(),
                 launch_inflight,
                 launch_uncertain,
-                primary_ready,
-                123,
+                lambda: 123,
+                resolution_complete,
                 deadline,
             )
         )
@@ -121,21 +169,68 @@ class GatedPackageLaunchTests(unittest.TestCase):
     def test_interrupted_primary_worker_is_allowed_to_finish_protection(self) -> None:
         launch_inflight = threading.Event()
         launch_uncertain = threading.Event()
-        primary_ready = threading.Event()
+        resolution_complete = threading.Event()
         deadline = Mock()
 
         self.assertTrue(
             preserve_interrupted_primary_launch(
+                threading.RLock(),
                 launch_inflight,
                 launch_uncertain,
-                primary_ready,
-                123,
+                lambda: 123,
+                resolution_complete,
                 deadline,
             )
         )
         self.assertFalse(launch_inflight.is_set())
         self.assertTrue(launch_uncertain.is_set())
         deadline.cancel.assert_called_once_with()
+
+    def test_spawn_snapshot_waits_for_atomic_pid_and_inflight_transition(self) -> None:
+        class BlockingLock:
+            def __init__(self) -> None:
+                self.entered = threading.Event()
+                self.release = threading.Event()
+
+            def __enter__(self) -> None:
+                self.entered.set()
+                if not self.release.wait(1):
+                    raise TimeoutError("snapshot lock was not released")
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        state_lock = BlockingLock()
+        launch_inflight = threading.Event()
+        launch_inflight.set()
+        pid: int | None = None
+        getter_called = threading.Event()
+        result: list[tuple[int | None, bool]] = []
+
+        def get_pid() -> int | None:
+            getter_called.set()
+            return pid
+
+        snapshot_thread = threading.Thread(
+            target=lambda: result.append(
+                primary_spawn_state_snapshot(
+                    state_lock, get_pid, launch_inflight
+                )
+            )
+        )
+        snapshot_thread.start()
+        self.assertTrue(state_lock.entered.wait(1))
+        self.assertFalse(getter_called.is_set())
+
+        # Complete the same transition as spawn_worker while the snapshot is
+        # blocked on the state lock.
+        pid = 123
+        launch_inflight.clear()
+        state_lock.release.set()
+        snapshot_thread.join(1)
+
+        self.assertFalse(snapshot_thread.is_alive())
+        self.assertEqual(result, [(123, False)])
 
     def test_uncertain_launch_recovery_stays_with_observed_spawn_worker(self) -> None:
         self.assertEqual(uncertain_launch_recovery_owner(123), "spawn-worker")
