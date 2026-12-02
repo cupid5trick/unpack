@@ -20,12 +20,13 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 FRIDA_SPAWN_GATING_WATCHDOG_SECONDS = 8.0
 TARGET_SPAWN_PROTECTION_DEADLINE_SECONDS = 4.0
 PRIMARY_SPAWN_PROTECTION_DEADLINE_SECONDS = 7.0
+PRIMARY_TERMINATION_RETRY_WINDOW_SECONDS = 20.0
 FRIDA_WATCHDOG_SAFETY_MARGIN_SECONDS = 1.5
 FRIDA_KILL_WORKER_LIMIT = 4
 
@@ -65,6 +66,31 @@ def bounded_wait_seconds(timeout: float, deadline: float | None) -> float:
     if deadline is None:
         return timeout
     return max(0.0, min(timeout, deadline - time.monotonic()))
+
+
+def retry_until(
+    attempt: Callable[[], bool],
+    retry_delay: float,
+    *,
+    deadline: float | None = None,
+    stop_event: threading.Event | None = None,
+) -> bool:
+    """Retry on the current worker until success, shutdown, or a deadline."""
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return False
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        if attempt():
+            return True
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            return False
+        wait_for = retry_delay if remaining is None else min(retry_delay, remaining)
+        if stop_event is None:
+            time.sleep(wait_for)
+        elif stop_event.wait(wait_for):
+            return False
 
 
 class SpawnGateDeadline:
@@ -606,52 +632,50 @@ def main() -> int:
             pending_pids = set(gated_deadlines)
         pending_pids.add(pid)
         pending_pids = sorted(pending_pids)
+
         def terminate_before_watchdog() -> None:
-            if time.monotonic() >= watchdog_cutoff:
+            def attempt_termination() -> bool:
+                try:
+                    terminated, method, failures = terminate_pending_target_spawns(
+                        device,
+                        args.adb,
+                        args.device,
+                        args.package,
+                        pending_pids,
+                        timeout=0.75,
+                        deadline=watchdog_cutoff,
+                    )
+                except Exception as error:
+                    terminated, method, failures = False, None, [str(error)]
+                if terminated and time.monotonic() < watchdog_cutoff:
+                    emit(
+                        "pending_target_spawns_terminated_before_frida_watchdog",
+                        trigger_pid=pid,
+                        source=source,
+                        pids=pending_pids,
+                        via=method,
+                    )
+                    return True
+                emit(
+                    "pending_target_spawn_termination_attempt_failed",
+                    trigger_pid=pid,
+                    source=source,
+                    pids=pending_pids,
+                    failures=failures,
+                )
+                return False
+
+            if not retry_until(
+                attempt_termination,
+                0.25,
+                deadline=watchdog_cutoff,
+            ):
                 emit(
                     "target_spawn_deadline_termination_failed",
                     trigger_pid=pid,
                     source=source,
                     pids=pending_pids,
                     reason="watchdog safety cutoff elapsed",
-                )
-                return
-            terminated, method, failures = terminate_pending_target_spawns(
-                device,
-                args.adb,
-                args.device,
-                args.package,
-                pending_pids,
-                timeout=0.75,
-                deadline=watchdog_cutoff,
-            )
-            if terminated:
-                emit(
-                    "pending_target_spawns_terminated_before_frida_watchdog",
-                    trigger_pid=pid,
-                    source=source,
-                    pids=pending_pids,
-                    via=method,
-                )
-                return
-            emit(
-                "pending_target_spawn_termination_attempt_failed",
-                trigger_pid=pid,
-                source=source,
-                pids=pending_pids,
-                failures=failures,
-            )
-            retry_delay = min(0.25, watchdog_cutoff - time.monotonic())
-            if retry_delay > 0:
-                retry = threading.Timer(retry_delay, terminate_before_watchdog)
-                retry.daemon = True
-                retry.start()
-            else:
-                emit(
-                    "target_spawn_deadline_termination_failed",
-                    trigger_pid=pid,
-                    source=source,
-                    pids=pending_pids,
                 )
 
         terminate_before_watchdog()
@@ -723,9 +747,14 @@ def main() -> int:
             emit("resume_error", pid=pid, error=str(error))
             return False
 
-    def terminate_gated_process(pid: int, reason: str) -> bool:
+    def terminate_gated_process(
+        pid: int, reason: str, deadline: float | None = None
+    ) -> bool:
         """Keep a failed gated process from running without protection."""
-        killed, frida_error = frida_device_kill(device, pid, timeout=0.75)
+        timeout = bounded_wait_seconds(0.75, deadline)
+        if timeout <= 0:
+            return False
+        killed, frida_error = frida_device_kill(device, pid, timeout=timeout)
         if killed:
             emit("unprotected_process_killed", pid=pid, reason=reason)
             return True
@@ -735,9 +764,12 @@ def main() -> int:
             reason=reason,
             error=frida_error,
         )
+        timeout = bounded_wait_seconds(0.75, deadline)
+        if timeout <= 0:
+            return False
         try:
             identity = process_identity(
-                args.adb, args.device, pid, timeout=0.75
+                args.adb, args.device, pid, timeout=timeout
             )
         except Exception as error:
             emit(
@@ -755,8 +787,11 @@ def main() -> int:
                 current_identity=identity,
             )
             return False
+        timeout = bounded_wait_seconds(0.75, deadline)
+        if timeout <= 0:
+            return False
         try:
-            adb_signal(args.adb, args.device, pid, "KILL", timeout=0.75)
+            adb_signal(args.adb, args.device, pid, "KILL", timeout=timeout)
             emit("unprotected_process_killed", pid=pid, reason=reason, via="adb")
             return True
         except Exception as adb_error:
@@ -779,28 +814,35 @@ def main() -> int:
             pid=pid,
             deadline_seconds=PRIMARY_SPAWN_PROTECTION_DEADLINE_SECONDS,
         )
+        termination_deadline = (
+            time.monotonic() + PRIMARY_TERMINATION_RETRY_WINDOW_SECONDS
+        )
 
-        def retry_termination() -> None:
+        def attempt_termination() -> bool:
             nonlocal primary_terminated
             if shutting_down.is_set() or primary_terminated:
-                return
+                return primary_terminated
             current_pid = primary_pid
             terminated = False
             force_stopped = False
             if current_pid is not None:
                 terminated = terminate_gated_process(
-                    current_pid, "primary process protection deadline expired"
+                    current_pid,
+                    "primary process protection deadline expired",
+                    deadline=termination_deadline,
                 )
             if not terminated:
+                timeout = bounded_wait_seconds(0.75, termination_deadline)
                 try:
-                    adb_force_stop(
-                        args.adb, args.device, args.package, timeout=0.75
-                    )
-                    force_stopped = True
-                    emit(
-                        "primary_package_force_stopped_after_deadline",
-                        pid=current_pid,
-                    )
+                    if timeout > 0:
+                        adb_force_stop(
+                            args.adb, args.device, args.package, timeout=timeout
+                        )
+                        force_stopped = True
+                        emit(
+                            "primary_package_force_stopped_after_deadline",
+                            pid=current_pid,
+                        )
                 except Exception as error:
                     emit(
                         "primary_package_force_stop_after_deadline_failed",
@@ -815,19 +857,21 @@ def main() -> int:
                 primary_terminated = (
                     primary_terminated or terminated or force_stopped
                 )
-            if not primary_terminated and not shutting_down.is_set():
-                retry = threading.Timer(0.5, retry_termination)
-                retry.daemon = True
-                try:
-                    retry.start()
-                except Exception as error:
-                    emit(
-                        "primary_process_termination_retry_start_failed",
-                        pid=primary_pid,
-                        error=str(error),
-                    )
+            return primary_terminated
 
-        retry_termination()
+        retry_until(
+            attempt_termination,
+            0.5,
+            deadline=termination_deadline,
+            stop_event=shutting_down,
+        )
+        if not primary_terminated and not shutting_down.is_set():
+            emit(
+                "primary_process_termination_retry_deadline_expired",
+                pid=primary_pid,
+                retry_window_seconds=PRIMARY_TERMINATION_RETRY_WINDOW_SECONDS,
+                spawn_still_inflight=primary_spawn_inflight.is_set(),
+            )
 
     def protect_process(
         pid: int,

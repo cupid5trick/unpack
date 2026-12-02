@@ -20,6 +20,7 @@ from frida_guard import (
     is_package_process,
     process_identity,
     requires_spawn_gate_deadline,
+    retry_until,
     resume_process,
     seccomp_report_ready,
     suspend_process,
@@ -48,6 +49,38 @@ class ProcessIdentityTests(unittest.TestCase):
         self.assertTrue(is_package_process("com.swhysc.scyd", "com.swhysc.scyd"))
         self.assertTrue(is_package_process("com.swhysc.scyd:tools", "com.swhysc.scyd"))
         self.assertFalse(is_package_process("com.swhysc.scyd.other", "com.swhysc.scyd"))
+
+
+class RetryTests(unittest.TestCase):
+    def test_retry_until_repeats_without_creating_timer_threads(self) -> None:
+        attempts = 0
+
+        def attempt() -> bool:
+            nonlocal attempts
+            attempts += 1
+            return attempts == 2
+
+        with patch(
+            "frida_guard.threading.Timer.start",
+            side_effect=AssertionError("retry must not create a timer thread"),
+        ):
+            self.assertTrue(retry_until(attempt, 0.001))
+
+        self.assertEqual(attempts, 2)
+
+    def test_retry_until_stops_at_deadline(self) -> None:
+        attempts = 0
+
+        def attempt() -> bool:
+            nonlocal attempts
+            attempts += 1
+            return False
+
+        deadline = time.monotonic() + 0.01
+        self.assertFalse(retry_until(attempt, 0.002, deadline=deadline))
+        self.assertGreater(attempts, 1)
+        self.assertLess(time.monotonic(), deadline + 0.02)
+
 
 class DeviceSpawnGatingTests(unittest.TestCase):
     def test_device_gating_avoids_process_enumeration_and_zygote_attach(self) -> None:
