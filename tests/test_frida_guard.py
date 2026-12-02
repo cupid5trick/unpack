@@ -28,6 +28,7 @@ from frida_guard import (
     retry_until,
     resume_process,
     seccomp_report_ready,
+    should_defer_uncertain_launch_shutdown,
     suspend_process,
     terminate_pending_target_spawns,
     uncertain_launch_recovery_owner,
@@ -91,6 +92,23 @@ class GatedPackageLaunchTests(unittest.TestCase):
         )
         self.assertEqual(
             primary_deadline_cleanup_action(None, False), "force-stop-package"
+        )
+
+    def test_shutdown_waits_only_while_spawn_gating_is_still_active(self) -> None:
+        launch_uncertain = threading.Event()
+        spawn_gating_lost = threading.Event()
+        launch_uncertain.set()
+
+        self.assertTrue(
+            should_defer_uncertain_launch_shutdown(
+                launch_uncertain, spawn_gating_lost
+            )
+        )
+        spawn_gating_lost.set()
+        self.assertFalse(
+            should_defer_uncertain_launch_shutdown(
+                launch_uncertain, spawn_gating_lost
+            )
         )
 
     def test_launches_package_through_android_monkey(self) -> None:

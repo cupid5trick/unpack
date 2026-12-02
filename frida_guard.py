@@ -90,6 +90,13 @@ def primary_deadline_cleanup_action(
     return "force-stop-package"
 
 
+def should_defer_uncertain_launch_shutdown(
+    launch_uncertain: threading.Event, spawn_gating_lost: threading.Event
+) -> bool:
+    """Wait for an uncertain launch only while Frida still holds the gate."""
+    return launch_uncertain.is_set() and not spawn_gating_lost.is_set()
+
+
 def has_spawn_gating_watchdog(version: Any) -> bool:
     match = re.match(r"^(\d+)\.(\d+)", str(version or ""))
     if match is None:
@@ -939,7 +946,9 @@ def main() -> int:
 
     def expire_primary_spawn(pid: int | None) -> None:
         nonlocal primary_terminated, primary_spawn_error
-        if primary_launch_uncertain.is_set():
+        if should_defer_uncertain_launch_shutdown(
+            primary_launch_uncertain, spawn_gating_lost
+        ):
             emit(
                 "primary_spawn_deadline_expired_with_uncertain_launch",
                 pid=pid,
@@ -1747,7 +1756,9 @@ def main() -> int:
                     "again to force teardown"
                 ),
             )
-        while primary_launch_uncertain.is_set():
+        while should_defer_uncertain_launch_shutdown(
+            primary_launch_uncertain, spawn_gating_lost
+        ):
             try:
                 time.sleep(0.5)
             except KeyboardInterrupt:
