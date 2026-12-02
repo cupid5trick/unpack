@@ -295,6 +295,58 @@ class SpawnGateDeadlineTests(unittest.TestCase):
         self.assertIsNone(method)
         self.assertEqual(len(failures), 3)
 
+    def test_expired_watchdog_cutoff_skips_all_termination_methods(self) -> None:
+        device = Mock()
+        with (
+            patch("frida_guard.adb_kill_target_processes") as adb_kill,
+            patch("frida_guard.adb_force_stop") as force_stop,
+        ):
+            terminated, method, failures = terminate_pending_target_spawns(
+                device,
+                "adb",
+                "device",
+                "com.example.app",
+                [123],
+                0.75,
+                deadline=time.monotonic() - 0.01,
+            )
+
+        self.assertFalse(terminated)
+        self.assertIsNone(method)
+        self.assertIn("watchdog safety deadline elapsed", failures[0])
+        device.kill.assert_not_called()
+        adb_kill.assert_not_called()
+        force_stop.assert_not_called()
+
+    def test_watchdog_cutoff_caps_each_fallback_timeout(self) -> None:
+        device = Mock()
+        device.kill.side_effect = RuntimeError("Frida channel unavailable")
+        cutoff = time.monotonic() + 0.2
+        with (
+            patch(
+                "frida_guard.adb_kill_target_processes",
+                side_effect=RuntimeError("ADB shell unavailable"),
+            ) as adb_kill,
+            patch(
+                "frida_guard.adb_force_stop",
+                side_effect=RuntimeError("ActivityManager unavailable"),
+            ) as force_stop,
+        ):
+            terminated, method, _ = terminate_pending_target_spawns(
+                device,
+                "adb",
+                "device",
+                "com.example.app",
+                [123],
+                0.75,
+                deadline=cutoff,
+            )
+
+        self.assertFalse(terminated)
+        self.assertIsNone(method)
+        self.assertLessEqual(adb_kill.call_args.args[-1], 0.2)
+        self.assertLessEqual(force_stop.call_args.kwargs["timeout"], 0.2)
+
 
 class SeccompReportTests(unittest.TestCase):
     def test_ready_requires_successful_complete_thread_coverage(self) -> None:
