@@ -28,6 +28,7 @@ TARGET_SPAWN_PROTECTION_DEADLINE_SECONDS = 4.0
 PRIMARY_SPAWN_PROTECTION_DEADLINE_SECONDS = 7.0
 PRIMARY_TERMINATION_RETRY_WINDOW_SECONDS = 20.0
 FRIDA_SPAWN_CANCEL_GRACE_SECONDS = 2.0
+FRIDA_LATE_SPAWN_CLEANUP_SECONDS = 3.5
 FRIDA_WATCHDOG_SAFETY_MARGIN_SECONDS = 1.5
 FRIDA_KILL_WORKER_LIMIT = 4
 
@@ -69,6 +70,35 @@ def bounded_wait_seconds(timeout: float, deadline: float | None) -> float:
     return max(0.0, min(timeout, deadline - time.monotonic()))
 
 
+def terminate_late_spawn(
+    pid: int,
+    terminate_pid: Callable[[int, float], bool],
+    force_stop: Callable[[float], None],
+    timeout: float = FRIDA_LATE_SPAWN_CLEANUP_SECONDS,
+) -> tuple[bool, str | None]:
+    """Keep bounded time for package force-stop after PID-specific cleanup."""
+    deadline = time.monotonic() + timeout
+    force_stop_budget = max(0.0, min(0.75, timeout))
+    pid_cleanup_deadline = deadline - force_stop_budget
+    failures: list[str] = []
+    try:
+        if terminate_pid(pid, pid_cleanup_deadline):
+            return True, None
+    except Exception as error:
+        failures.append(f"PID termination: {error}")
+
+    remaining = bounded_wait_seconds(force_stop_budget, deadline)
+    if remaining <= 0:
+        failures.append("cleanup deadline elapsed before package force-stop")
+        return False, "; ".join(failures)
+    try:
+        force_stop(remaining)
+        return True, None
+    except Exception as error:
+        failures.append(f"package force-stop: {error}")
+        return False, "; ".join(failures)
+
+
 def retry_until(
     attempt: Callable[[], bool],
     retry_delay: float,
@@ -101,9 +131,11 @@ class BoundedCall:
         self,
         operation: Callable[[], Any],
         on_late_result: Callable[[Any, Exception | None], None],
+        on_timeout: Callable[[], None] | None = None,
     ) -> None:
         self._operation = operation
         self._on_late_result = on_late_result
+        self._on_timeout = on_timeout
         self._lock = threading.Lock()
         self._completed = threading.Event()
         self._finished = False
@@ -120,10 +152,26 @@ class BoundedCall:
 
     def wait(self, timeout: float) -> tuple[bool, Any, Exception | None]:
         if not self._completed.wait(timeout):
+            timed_out = False
             with self._lock:
                 if not self._finished:
                     self._abandoned = True
-                    return False, None, None
+                    timed_out = True
+            if timed_out:
+                if self._on_timeout is not None:
+                    try:
+                        cancel_thread = threading.Thread(
+                            target=self._cancel_operation,
+                            name="frida-bounded-call-cancel",
+                            daemon=True,
+                        )
+                        cancel_thread.start()
+                    except Exception as error:
+                        emit(
+                            "bounded_call_timeout_cancel_start_failed",
+                            error=str(error),
+                        )
+                return False, None, None
         with self._lock:
             return True, self._result, self._error
 
@@ -154,6 +202,13 @@ class BoundedCall:
                 emit("bounded_call_late_result_handler_failed", error=str(callback_error))
             finally:
                 self._late_cleanup_done.set()
+
+    def _cancel_operation(self) -> None:
+        try:
+            if self._on_timeout is not None:
+                self._on_timeout()
+        except Exception as error:
+            emit("bounded_call_timeout_cancel_failed", error=str(error))
 
 
 class SpawnGateDeadline:
@@ -1339,7 +1394,8 @@ def main() -> int:
         def spawn_package() -> int:
             primary_spawn_inflight.set()
             try:
-                return int(device.spawn(args.package))
+                with spawn_cancellable:
+                    return int(device.spawn(args.package))
             finally:
                 primary_spawn_inflight.clear()
 
@@ -1361,33 +1417,35 @@ def main() -> int:
 
             late_pid = int(result)
             emit("late_primary_spawn_returned_pid", pid=late_pid)
-            deadline = time.monotonic() + 2 * 0.75
-            terminated = terminate_gated_process(
+            # Reserve four bounded 0.75 s stages: Frida kill, PID identity
+            # check, verified PID kill, and the package force-stop fallback.
+            terminated, cleanup_error = terminate_late_spawn(
                 late_pid,
-                "Frida spawn returned after the controller deadline",
-                deadline=deadline,
+                lambda current_pid, deadline: terminate_gated_process(
+                    current_pid,
+                    "Frida spawn returned after the controller deadline",
+                    deadline=deadline,
+                ),
+                lambda timeout: adb_force_stop(
+                    args.adb, args.device, args.package, timeout=timeout
+                ),
             )
-            if not terminated:
-                try:
-                    timeout = bounded_wait_seconds(0.75, deadline)
-                    if timeout > 0:
-                        adb_force_stop(
-                            args.adb, args.device, args.package, timeout=timeout
-                        )
-                        terminated = True
-                except Exception as force_stop_error:
-                    emit(
-                        "late_primary_spawn_force_stop_failed",
-                        pid=late_pid,
-                        error=str(force_stop_error),
-                    )
             if terminated:
                 primary_terminated = True
                 emit("late_primary_spawn_terminated", pid=late_pid)
             else:
-                emit("late_primary_spawn_termination_unverified", pid=late_pid)
+                emit(
+                    "late_primary_spawn_termination_unverified",
+                    pid=late_pid,
+                    error=cleanup_error,
+                )
 
-        spawn_call = BoundedCall(spawn_package, terminate_late_spawn)
+        spawn_cancellable = frida.Cancellable()
+        spawn_call = BoundedCall(
+            spawn_package,
+            terminate_late_spawn,
+            on_timeout=spawn_cancellable.cancel,
+        )
         primary_spawn_inflight.set()
         try:
             spawn_call.start()

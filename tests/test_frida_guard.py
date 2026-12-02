@@ -25,6 +25,7 @@ from frida_guard import (
     resume_process,
     seccomp_report_ready,
     suspend_process,
+    terminate_late_spawn,
     terminate_pending_target_spawns,
 )
 
@@ -32,7 +33,8 @@ from frida_guard import (
 class BoundedCallTests(unittest.TestCase):
     def test_completed_call_returns_result_without_late_cleanup(self) -> None:
         cleanup = Mock()
-        call = BoundedCall(lambda: 42, cleanup)
+        cancel = Mock()
+        call = BoundedCall(lambda: 42, cleanup, on_timeout=cancel)
         call.start()
 
         completed, result, error = call.wait(1)
@@ -41,22 +43,31 @@ class BoundedCallTests(unittest.TestCase):
         self.assertEqual(result, 42)
         self.assertIsNone(error)
         cleanup.assert_not_called()
+        cancel.assert_not_called()
 
     def test_timed_out_call_runs_cleanup_when_result_arrives_late(self) -> None:
         release = threading.Event()
         cleanup = Mock()
+        cancel = Mock()
+        cancel_called = threading.Event()
+
+        def cancel_operation() -> None:
+            cancel()
+            cancel_called.set()
 
         def return_late() -> int:
             release.wait()
             return 42
 
-        call = BoundedCall(return_late, cleanup)
+        call = BoundedCall(return_late, cleanup, on_timeout=cancel_operation)
         call.start()
 
         completed, result, error = call.wait(0.01)
         self.assertFalse(completed)
         self.assertIsNone(result)
         self.assertIsNone(error)
+        self.assertTrue(cancel_called.wait(1))
+        cancel.assert_called_once_with()
 
         release.set()
         self.assertTrue(call.wait_for_completion(1))
@@ -79,6 +90,113 @@ class BoundedCallTests(unittest.TestCase):
         self.assertTrue(call.wait_for_late_cleanup(1))
         self.assertIsInstance(cleanup.call_args.args[1], RuntimeError)
         self.assertEqual(str(cleanup.call_args.args[1]), "spawn failed")
+
+    def test_timeout_cancellation_failure_does_not_prevent_timeout_result(self) -> None:
+        release = threading.Event()
+
+        def block() -> None:
+            release.wait()
+
+        cancel = Mock(side_effect=RuntimeError("cancel failed"))
+        cancel_called = threading.Event()
+
+        def fail_cancel() -> None:
+            try:
+                cancel()
+            finally:
+                cancel_called.set()
+
+        call = BoundedCall(block, Mock(), on_timeout=fail_cancel)
+        call.start()
+
+        with patch("frida_guard.emit") as emit:
+            emit_called = threading.Event()
+            emit.side_effect = lambda *args, **kwargs: emit_called.set()
+            self.assertEqual(call.wait(0.01), (False, None, None))
+            self.assertTrue(cancel_called.wait(1))
+            self.assertTrue(emit_called.wait(1))
+
+        cancel.assert_called_once_with()
+        emit.assert_called_once_with(
+            "bounded_call_timeout_cancel_failed", error="cancel failed"
+        )
+        release.set()
+
+    def test_blocking_timeout_cancellation_does_not_block_waiter(self) -> None:
+        release_operation = threading.Event()
+        release_cancel = threading.Event()
+        cancel_started = threading.Event()
+
+        def block() -> None:
+            release_operation.wait()
+
+        def block_cancel() -> None:
+            cancel_started.set()
+            release_cancel.wait()
+
+        call = BoundedCall(block, Mock(), on_timeout=block_cancel)
+        call.start()
+
+        self.assertEqual(call.wait(0.01), (False, None, None))
+        self.assertTrue(cancel_started.wait(1))
+        release_cancel.set()
+        release_operation.set()
+
+
+class LateSpawnCleanupTests(unittest.TestCase):
+    def test_package_force_stop_has_budget_after_pid_cleanup_stages(self) -> None:
+        clock = [100.0]
+        force_stop = Mock()
+
+        def spend_pid_cleanup_budget(pid: int, deadline: float) -> bool:
+            self.assertEqual(pid, 123)
+            self.assertEqual(deadline, 102.75)
+            clock[0] += 2.25  # Frida kill, identity check, and PID kill timeouts.
+            return False
+
+        with patch("frida_guard.time.monotonic", side_effect=lambda: clock[0]):
+            terminated, error = terminate_late_spawn(
+                123, spend_pid_cleanup_budget, force_stop
+            )
+
+        self.assertTrue(terminated)
+        self.assertIsNone(error)
+        force_stop.assert_called_once_with(0.75)
+
+    def test_package_force_stop_has_reserved_budget_after_pid_deadline(self) -> None:
+        clock = [100.0]
+        force_stop = Mock()
+        pid_deadlines = []
+
+        def exhaust_budget(pid: int, deadline: float) -> bool:
+            pid_deadlines.append(deadline)
+            clock[0] = deadline
+            return False
+
+        with patch("frida_guard.time.monotonic", side_effect=lambda: clock[0]):
+            terminated, error = terminate_late_spawn(123, exhaust_budget, force_stop)
+
+        self.assertTrue(terminated)
+        self.assertIsNone(error)
+        self.assertEqual(pid_deadlines, [102.75])
+        force_stop.assert_called_once_with(0.75)
+
+    def test_package_force_stop_is_skipped_if_pid_cleanup_ignores_its_deadline(self) -> None:
+        clock = [100.0]
+        force_stop = Mock()
+
+        def overrun_pid_cleanup(pid: int, deadline: float) -> bool:
+            clock[0] = 103.5
+            return False
+
+        with patch("frida_guard.time.monotonic", side_effect=lambda: clock[0]):
+            terminated, error = terminate_late_spawn(
+                123, overrun_pid_cleanup, force_stop
+            )
+
+        self.assertFalse(terminated)
+        self.assertIn("before package force-stop", error or "")
+        force_stop.assert_not_called()
 
 
 class ProcessIdentityTests(unittest.TestCase):
