@@ -23,10 +23,12 @@ from typing import Any, Callable
 
 
 FRIDA_SPAWN_GATING_WATCHDOG_SECONDS = 8.0
-TARGET_SPAWN_PROTECTION_DEADLINE_SECONDS = 4.0
+FRIDA_WATCHDOG_SAFETY_MARGIN_SECONDS = 1.5
+TARGET_SPAWN_PROTECTION_DEADLINE_SECONDS = (
+    FRIDA_SPAWN_GATING_WATCHDOG_SECONDS - FRIDA_WATCHDOG_SAFETY_MARGIN_SECONDS
+)
 PRIMARY_SPAWN_PROTECTION_DEADLINE_SECONDS = 7.0
 PRIMARY_TERMINATION_RETRY_WINDOW_SECONDS = 20.0
-FRIDA_WATCHDOG_SAFETY_MARGIN_SECONDS = 1.5
 FRIDA_KILL_WORKER_LIMIT = 4
 
 _frida_kill_slots = threading.BoundedSemaphore(FRIDA_KILL_WORKER_LIMIT)
@@ -212,6 +214,11 @@ def has_spawn_gating_watchdog(version: Any) -> bool:
 def requires_spawn_gate_deadline(source: str, watchdog_available: bool) -> bool:
     """Only unsolicited device spawns use Frida's short gate watchdog."""
     return watchdog_available and source == "device-spawn-gating"
+
+
+def target_spawn_expiry_batch(expired_pid: int, pending_pids: set[int]) -> list[int]:
+    """Return only the still-pending PID whose own gated-spawn deadline expired."""
+    return [expired_pid] if expired_pid in pending_pids else []
 
 
 def bounded_wait_seconds(timeout: float, deadline: float | None) -> float:
@@ -477,6 +484,15 @@ def frida_device_kill(
     return False, str(outcome.get("error", f"Frida kill {pid} failed"))
 
 
+def resume_gated_spawn(device: Any, pid: int) -> tuple[bool, str | None]:
+    """Acknowledge a gated spawn and cancel Frida's per-PID watchdog."""
+    try:
+        device.resume(pid)
+    except Exception as error:
+        return False, str(error)
+    return True, None
+
+
 def terminate_pending_target_spawns(
     device: Any,
     adb: str,
@@ -509,7 +525,11 @@ def terminate_pending_target_spawns(
         killed, error = frida_device_kill(device, pid, remaining)
         remaining_pids -= 1
         if killed:
-            frida_killed.append(pid)
+            resumed, resume_error = resume_gated_spawn(device, pid)
+            if resumed:
+                frida_killed.append(pid)
+            else:
+                failures.append(f"Frida resume {pid}: {resume_error}")
         else:
             failures.append(f"Frida kill {pid}: {error}")
     if len(frida_killed) == len(safe_pids):
@@ -524,7 +544,14 @@ def terminate_pending_target_spawns(
         return False, None, failures
     try:
         adb_kill_target_processes(adb, device_id, safe_pids, package, remaining)
-        return True, "adb-verified-pid-kill", failures
+        resume_failures = []
+        for pid in safe_pids:
+            resumed, error = resume_gated_spawn(device, pid)
+            if not resumed:
+                resume_failures.append(f"Frida resume {pid}: {error}")
+        failures.extend(resume_failures)
+        if not resume_failures:
+            return True, "adb-verified-pid-kill", failures
     except Exception as error:
         failures.append(f"ADB PID kill: {error}")
 
@@ -537,7 +564,15 @@ def terminate_pending_target_spawns(
         return False, None, failures
     try:
         adb_force_stop(adb, device_id, package, timeout=remaining)
-        return True, "adb-package-force-stop", failures
+        resume_failures = []
+        for pid in safe_pids:
+            resumed, error = resume_gated_spawn(device, pid)
+            if not resumed:
+                resume_failures.append(f"Frida resume {pid}: {error}")
+        failures.extend(resume_failures)
+        if not resume_failures:
+            return True, "adb-package-force-stop", failures
+        return False, None, failures
     except Exception as error:
         failures.append(f"ADB force-stop: {error}")
         return False, None, failures
@@ -865,9 +900,14 @@ def main() -> int:
             frida_watchdog_seconds=FRIDA_SPAWN_GATING_WATCHDOG_SECONDS,
         )
         with gated_deadlines_lock:
-            pending_pids = set(gated_deadlines)
-        pending_pids.add(pid)
-        pending_pids = sorted(pending_pids)
+            pending_pids = target_spawn_expiry_batch(pid, set(gated_deadlines))
+        if not pending_pids:
+            emit(
+                "target_spawn_expiry_already_resolved",
+                pid=pid,
+                source=source,
+            )
+            return
 
         def terminate_before_watchdog() -> None:
             def attempt_termination() -> bool:
@@ -988,12 +1028,10 @@ def main() -> int:
         primary_ready.set()
 
     def resume_gated_process(pid: int) -> bool:
-        try:
-            device.resume(pid)
-            return True
-        except Exception as error:
-            emit("resume_error", pid=pid, error=str(error))
-            return False
+        resumed, error = resume_gated_spawn(device, pid)
+        if not resumed:
+            emit("resume_error", pid=pid, error=error)
+        return resumed
 
     def terminate_gated_process(
         pid: int, reason: str, deadline: float | None = None
@@ -1005,7 +1043,11 @@ def main() -> int:
         killed, frida_error = frida_device_kill(device, pid, timeout=timeout)
         if killed:
             emit("unprotected_process_killed", pid=pid, reason=reason)
-            return True
+            if resume_gated_process(pid):
+                emit("dead_gated_spawn_released", pid=pid, reason=reason)
+                return True
+            emit("dead_gated_spawn_release_failed", pid=pid, reason=reason)
+            return False
         emit(
             "frida_kill_error",
             pid=pid,
@@ -1027,7 +1069,13 @@ def main() -> int:
                 error=str(error),
             )
             return False
-        if identity is None or not is_package_process(identity[0], args.package):
+        if identity is None:
+            if resume_gated_process(pid):
+                emit("dead_gated_spawn_released", pid=pid, reason=reason)
+                return True
+            emit("dead_gated_spawn_release_failed", pid=pid, reason=reason)
+            return False
+        if not is_package_process(identity[0], args.package):
             emit(
                 "unprotected_process_kill_skipped",
                 pid=pid,
@@ -1040,6 +1088,9 @@ def main() -> int:
             return False
         try:
             adb_signal(args.adb, args.device, pid, "KILL", timeout=timeout)
+            if not resume_gated_process(pid):
+                emit("dead_gated_spawn_release_failed", pid=pid, reason=reason)
+                return False
             emit("unprotected_process_killed", pid=pid, reason=reason, via="adb")
             return True
         except Exception as adb_error:
