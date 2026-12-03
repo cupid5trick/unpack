@@ -50,6 +50,33 @@ def proc_stat_state(stat_line: str) -> str | None:
     return fields[0] if fields else None
 
 
+def attach_fallback_pid(contents: str, package: str) -> int | None:
+    emitted_pid = re.search(
+        r'"event": "attach_fallback_spawned_pid", "pid": (\d+)', contents
+    )
+    if emitted_pid:
+        return int(emitted_pid.group(1))
+    if '"event": "attach_fallback_started"' not in contents:
+        return None
+    paused_targets = re.findall(
+        rf'"event": "target_spawn_paused", "pid": (\d+), "identifier": "{re.escape(package)}"',
+        contents,
+    )
+    return int(paused_targets[-1]) if paused_targets else None
+
+
+def attach_fallback_pending(contents: str, package: str) -> bool:
+    transition_started = (
+        '"event": "attach_or_load_error"' in contents
+        or '"event": "attach_fallback_started"' in contents
+    )
+    return transition_started and attach_fallback_pid(contents, package) is None
+
+
+def instrumentation_ready_for_pid(contents: str, pid: int) -> bool:
+    return re.search(rf'"event": "instrumentation_ready", "pid": {pid},', contents) is not None
+
+
 def pid_alive(pid: int) -> bool:
     stat_line = adb_root(f"cat /proc/{pid}/stat", allow_failure=True)
     return proc_stat_state(stat_line) not in (None, "Z", "X")
@@ -134,23 +161,30 @@ def run(args: argparse.Namespace) -> int:
                 if match:
                     target_pid = int(match.group(1))
             if args.mode == "attach":
-                fallback = re.search(
-                    r'"event": "attach_fallback_spawned_pid", "pid": (\d+)',
-                    contents,
-                )
-                if fallback:
-                    target_pid = int(fallback.group(1))
+                fallback_pid = attach_fallback_pid(contents, PACKAGE)
+                if fallback_pid is not None:
+                    target_pid = fallback_pid
             if target_pid is not None:
                 awaiting_fallback_pid = (
                     args.mode == "attach"
-                    and '"event": "attach_fallback_started"' in contents
-                    and '"event": "attach_fallback_spawned_pid"' not in contents
+                    and attach_fallback_pending(contents, PACKAGE)
                 )
                 expected_live_attach_failure = (
                     args.mode == "attach"
-                    and '"event": "attach_fallback_started"' in contents
+                    and (
+                        '"event": "attach_or_load_error"' in contents
+                        or '"event": "attach_fallback_started"' in contents
+                    )
                 )
-                if not awaiting_fallback_pid and not pid_alive(target_pid):
+                attach_protection_pending = (
+                    args.mode == "attach"
+                    and not instrumentation_ready_for_pid(contents, target_pid)
+                )
+                if (
+                    not awaiting_fallback_pid
+                    and not attach_protection_pending
+                    and not pid_alive(target_pid)
+                ):
                     outcome = "main PID exited during guard window"
                     break
                 if (

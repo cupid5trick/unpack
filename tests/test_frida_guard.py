@@ -8,7 +8,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from frida_guard import (
+    FRIDA_SPAWN_GATING_WATCHDOG_SECONDS,
+    FRIDA_WATCHDOG_SAFETY_MARGIN_SECONDS,
     SpawnGateDeadline,
+    TARGET_SPAWN_PROTECTION_DEADLINE_SECONDS,
     adb_launch_package,
     adb_kill_target_process,
     adb_kill_target_processes,
@@ -29,12 +32,14 @@ from frida_guard import (
     preserve_uncertain_primary_launch,
     process_identity,
     requires_spawn_gate_deadline,
+    resume_gated_spawn,
     retry_until,
     resume_process,
     seccomp_report_ready,
     should_defer_uncertain_launch_shutdown,
     suspend_process,
     terminate_pending_target_spawns,
+    target_spawn_expiry_batch,
     uncertain_launch_recovery_owner,
 )
 
@@ -638,11 +643,34 @@ class ProcessResumeTests(unittest.TestCase):
 
 
 class SpawnGateDeadlineTests(unittest.TestCase):
+    def test_target_deadline_uses_watchdog_budget_after_safety_margin(self) -> None:
+        self.assertEqual(
+            TARGET_SPAWN_PROTECTION_DEADLINE_SECONDS,
+            FRIDA_SPAWN_GATING_WATCHDOG_SECONDS
+            - FRIDA_WATCHDOG_SAFETY_MARGIN_SECONDS,
+        )
+
     def test_readiness_wait_is_capped_by_shared_deadline(self) -> None:
         deadline = time.monotonic() + 0.05
         self.assertLessEqual(bounded_wait_seconds(20.0, deadline), 0.05)
         self.assertEqual(bounded_wait_seconds(0.1, None), 0.1)
         self.assertEqual(bounded_wait_seconds(20.0, time.monotonic() - 1), 0.0)
+
+    def test_expiry_does_not_terminate_a_newer_gated_spawn(self) -> None:
+        self.assertEqual(target_spawn_expiry_batch(3325, {3325, 3432}), [3325])
+        self.assertEqual(target_spawn_expiry_batch(3325, {3432}), [])
+
+    def test_resume_gated_spawn_clears_the_frida_pending_entry(self) -> None:
+        device = Mock()
+        self.assertEqual(resume_gated_spawn(device, 5531), (True, None))
+        device.resume.assert_called_once_with(5531)
+
+    def test_resume_gated_spawn_reports_a_failed_acknowledgement(self) -> None:
+        device = Mock()
+        device.resume.side_effect = RuntimeError("stale pending spawn")
+        self.assertEqual(
+            resume_gated_spawn(device, 5531), (False, "stale pending spawn")
+        )
 
     def test_deadline_can_be_completed_before_expiry(self) -> None:
         expired = Mock()
@@ -713,6 +741,7 @@ class SpawnGateDeadlineTests(unittest.TestCase):
         self.assertEqual(method, "frida-device-kill")
         self.assertEqual(failures, [])
         device.kill.assert_called_once_with(123)
+        device.resume.assert_called_once_with(123)
         adb_kill.assert_not_called()
         force_stop.assert_not_called()
 
